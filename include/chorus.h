@@ -17,7 +17,7 @@
 
 #include <stdint.h>
 
-enum ChorusMode : uint8_t { MODE_CHORUS = 0, MODE_SOLO = 1 };
+enum ChorusMode : uint8_t { MODE_CHORUS = 0, MODE_SOLO = 1, MODE_MIX = 2 };
 
 void chorusInit();
 void chorusTick();  // call every loop() iteration

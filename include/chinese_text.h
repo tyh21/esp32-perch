@@ -3,6 +3,8 @@
 #include <stdint.h>
 
 void chineseTextBegin();
+// Retry SD mount / font load every few seconds until ready (no-op if already ready).
+void chineseTextMaintain();
 bool chineseTextReady();
 int chineseTextWidth(const char* text, uint8_t size);
 void chineseTextDrawBuffer(uint16_t* pixels, int bufferWidth, int bufferHeight,

@@ -4,7 +4,11 @@
 
 class PsramCanvas : public Arduino_Canvas {
 public:
-    PsramCanvas(int16_t w, int16_t h, int16_t x, int16_t y);
+    // The output surface is always explicit: an implicit "draw to the panel"
+    // form would be ambiguous against the int16_t x,y overload and silently
+    // pick the wrong one.
+    PsramCanvas(int16_t w, int16_t h, Arduino_G* output, int16_t x, int16_t y,
+                uint8_t r = 0);
 
     bool begin(int32_t speed = GFX_SKIP_OUTPUT_BEGIN) override;
     void drawSpot(int32_t x, int32_t y, float r, uint16_t color);
@@ -13,10 +17,19 @@ public:
 };
 
 bool boardDisplayBegin();
-Arduino_CO5300& displayGfx();
+// Return the base class so the same UI code drives CO5300 or ST77916.
+Arduino_GFX& displayGfx();
 Arduino_ESP32QSPI& displayBus();
 void displaySetBrightness(uint8_t value);
 void displaySetSleep(bool sleep);
+// Push the composed frame to the panel. On the 3.5B this transfers the whole
+// PSRAM canvas as one bitmap; on the other boards the UI already drew straight
+// to the panel, so it is a no-op. Call once per frame after all drawing.
+void displayFlush();
+// The surface a compositing layer (the galaxy band) should render into. On the
+// 3.5B this is the full-frame canvas, so band pixels land in the frame that
+// displayFlush() pushes; on the other boards it is the panel itself.
+Arduino_G& displaySurface();
 
 constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return ((uint16_t)(r & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (b >> 3);

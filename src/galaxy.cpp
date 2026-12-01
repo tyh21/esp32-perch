@@ -12,6 +12,12 @@
 #include "syrinx.h"
 #include "ui.h"  // uiVoiceColor: a voice keeps its colour across both band pictures
 
+// Temporary investigation switch: report what the band actually has to draw.
+// Off by default; enable with -DLYREBIRD_GALAXY_DIAG=1 when chasing a blank band.
+#ifndef LYREBIRD_GALAXY_DIAG
+#define LYREBIRD_GALAXY_DIAG 0
+#endif
+
 // ---- the picture -----------------------------------------------------------
 //
 // A camera inside the corpus, following whichever bird is singing.
@@ -308,6 +314,9 @@ static float s_camDist = CAM_DIST_IDLE;
 static float s_yaw = 0, s_pitch = 0;
 static float s_cax = 1, s_sax = 0, s_cay = 1, s_say = 0;
 
+// Timestamp the drift clock was last advanced from. 0 = no previous frame.
+static uint32_t s_lastAngleMs = 0;
+
 // When each tag last sounded, for the framing. 0 = never.
 static uint32_t s_sangMs[TRAIL_TAGS];
 
@@ -467,9 +476,12 @@ void galaxyInit(int x, int y, int w, int h) {
     if (s_strikeDash < 1) s_strikeDash = 1;
     if (s_strikeGap < 1) s_strikeGap = 1;
 
-    // The native 480x480 layout needs a canvas larger than the original board's
-    // internal RAM budget. Allocate it from the ESP32-S3R8's octal PSRAM.
-    s_canvas = new PsramCanvas(s_w, s_h, s_x, s_y);
+    // The band needs its own buffer larger than internal RAM allows, so it lives
+    // in the ESP32-S3R8's octal PSRAM. It composites into displaySurface() at
+    // the band's own coordinates: on the 3.5B that is the full-frame canvas which
+    // displayFlush() pushes as a single bitmap; on the other boards it is the
+    // panel itself. Either way there is no extra full-screen intermediate copy.
+    s_canvas = new PsramCanvas(s_w, s_h, &displaySurface(), s_x, s_y);
     s_ready = s_canvas && s_canvas->begin();
     if (!s_ready) {
         delete s_canvas;
@@ -496,6 +508,7 @@ void galaxyReset() {
     s_frame = 0;
     s_yaw = 0.0f;
     s_pitch = 0.0f;
+    s_lastAngleMs = 0;
     s_camX = s_camY = s_camZ = 0.0f;
     s_camDist = CAM_DIST_IDLE;
     if (s_ready) {
@@ -507,11 +520,34 @@ void galaxyReset() {
 void galaxyFrame() {
     if (!s_ready) return;
     s_frame++;
+#if LYREBIRD_GALAXY_DIAG
+    const uint32_t frameUs0 = micros();
+#endif
 
-    // The clock's share of the drift. The yaw gets a target as well, further down,
-    // once there is a gesture to aim at.
-    s_pitch += 6.283185f / TURN_X_S * 0.04f;  // uiFrame() is paced at 25 Hz
-    s_yaw += 6.283185f / TURN_Y_S * 0.04f;
+    // The clock's share of the drift.
+    //
+    // Advanced by ELAPSED TIME, not by frame count. The comment here used to say
+    // "uiFrame() is paced at 25 Hz" and multiply by a fixed 0.04 s, which is only
+    // true when the loop actually keeps up. When it does not — and on this board it
+    // did not, running at a few frames a second — the camera advanced a few
+    // thousandths of a radian per second instead of a few hundredths, so it sat
+    // practically still at its boot pose and the band read as empty. The pitch is
+    // what swings the corpus into view, so a stalled pitch is a blank galaxy.
+    //
+    // Clamped to a quarter second so a long stall (audio task hogging the core, a
+    // slow flush) cannot snap the camera through a quarter turn in one frame.
+    const uint32_t nowMs = millis();
+    float dt = 0.04f;  // first frame after a reset has no delta to work from
+    if (s_lastAngleMs) {
+        const uint32_t since = nowMs - s_lastAngleMs;
+        // 0 ms can only happen if two frames land inside the same tick; treat it
+        // as no elapsed time rather than as a full 25 Hz frame.
+        dt = (since >= 250u) ? 0.25f : (float)since * 0.001f;
+    }
+    s_lastAngleMs = nowMs;
+
+    s_pitch += 6.283185f / TURN_X_S * dt;
+    s_yaw += 6.283185f / TURN_Y_S * dt;
 
     // ---- who is singing ----------------------------------------------------
     // One point per tag per frame, whatever the voice count: two syllables of the
@@ -519,11 +555,12 @@ void galaxyFrame() {
     SyrinxVoiceInfo voices[SYRINX_MAX_VOICES];
     const int n = syrinxSnapshot(voices, SYRINX_MAX_VOICES);
     const bool all = chorusAllBirds();
-    const uint32_t now = millis();
+    const uint32_t now = nowMs;
 
     float loudest[TRAIL_TAGS];
     float pitch[TRAIL_TAGS];
     memset(loudest, 0, sizeof(loudest));
+    memset(pitch, 0, sizeof(pitch));
 
     for (int i = 0; i < n; i++) {
         const uint8_t tag = voices[i].tag;
@@ -802,5 +839,103 @@ void galaxyFrame() {
         if (!alive) tr.n = 0;
     }
 
+#if LYREBIRD_GALAXY_DIAG
+    // Latching diagnostics, reported once a second.
+    //
+    // Sampled rather than single-shot, because a song only occupies a fraction
+    // of wall-clock time: one frame after boot almost always lands in silence
+    // and reads as lit=0 even when the band is drawing perfectly.
+    //
+    //   voices  max voices the synthesiser reported since the last report
+    //   loud    max tags that produced a loud enough envelope (>= 1 is the
+    //           first gate the threads need before anything can be drawn)
+    //   species max tags that also resolved to a species (the second gate)
+    //   live    tags whose thread had at least one live point drawn
+    //   in/out  live points that projected INSIDE / OUTSIDE the band. "live but
+    //           out" means the threads exist and the camera is simply not looking
+    //           at them, which is a completely different bug from "nothing live"
+    //   lit     peak non-background pixels found in the canvas after drawing
+    //   deg     camera pitch/yaw in degrees, so the drift can be seen moving
+    static int s_diagVoices = 0, s_diagLoud = 0, s_diagSpecies = 0, s_diagLive = 0;
+    static int s_diagIn = 0, s_diagOut = 0;
+    static int s_diagLit = 0;
+    static uint32_t s_diagMs = 0;
+    static uint32_t s_diagFrames = 0;
+    // Total microseconds spent INSIDE galaxyFrame since the last report. Divides
+    // out to ms/frame, which is what tells "the frame is slow" apart from "the
+    // frame is fine but something else holds the CPU": low fps with a low ms/frame
+    // means the time is going somewhere outside this function.
+    static uint64_t s_diagUs = 0;
+
+    if (n > s_diagVoices) s_diagVoices = n;
+    {
+        int nl = 0, ns = 0;
+        for (int tag = 0; tag < TRAIL_TAGS; tag++) {
+            if (loudest[tag] > 0.0f) nl++;
+            if (loudest[tag] > 0.0f && chorusSpeciesForTag((uint8_t)tag) >= 0) ns++;
+        }
+        if (nl > s_diagLoud) s_diagLoud = nl;
+        if (ns > s_diagSpecies) s_diagSpecies = ns;
+    }
+    {
+        int live = 0, in = 0, out = 0;
+        for (int tag = 0; tag < TRAIL_TAGS; tag++) {
+            const Trail& tr = s_trail[tag];
+            if (!tr.n) continue;
+            live++;
+            for (int i = 0; i < tr.n; i++) {
+                const uint8_t k = (uint8_t)((tr.head + TRAIL_LEN - tr.n + i) % TRAIL_LEN);
+                if ((uint16_t)(s_frame - tr.born[k]) >= TRAIL_LEN) continue;
+                float X, Y, pk;
+                project(tr.x[k], tr.y[k], tr.z[k], X, Y, pk);
+                if (X >= 0.0f && Y >= 0.0f && X < (float)s_w && Y < (float)s_h) in++;
+                else out++;
+            }
+        }
+        if (live > s_diagLive) s_diagLive = live;
+        if (in > s_diagIn) s_diagIn = in;
+        if (out > s_diagOut) s_diagOut = out;
+    }
+
+    // Blit to the panel BEFORE the accounting, so msf covers the whole frame
+    // including the QSPI transfer — the transfer is the part most likely to be
+    // the bottleneck, and measuring around it would hide exactly what we want.
     s_canvas->flush();
+
+    {
+        // Count everything that is not the black ground, sampled on a stride so
+        // the measurement cannot itself become the frame's cost.
+        const uint16_t* fb = s_canvas->getFramebuffer();
+        const int total = s_w * s_h;
+        int lit = 0;
+        for (int i = 0; i < total; i += 7) {
+            if (fb[i] != RGB565_BLACK) lit++;
+        }
+        lit = (int)((int64_t)lit * 7);
+        if (lit > s_diagLit) s_diagLit = lit;
+    }
+#if LYREBIRD_GALAXY_DIAG
+    s_diagUs += (uint32_t)(micros() - frameUs0);
+#endif
+    s_diagFrames++;
+    const uint32_t dnow = millis();
+    if (dnow - s_diagMs >= 1000) {
+        Serial.printf("galaxy diag: %ufps voices=%d loud=%d species=%d live=%d "
+                      "in=%d out=%d lit=%d/%d band=%dx%d scale=%.2f "
+                      "pitch=%.0f yaw=%.0f msf=%.1f\n",
+                      (unsigned)s_diagFrames, s_diagVoices, s_diagLoud, s_diagSpecies,
+                      s_diagLive, s_diagIn, s_diagOut, s_diagLit, s_w * s_h, s_w, s_h,
+                      s_pixelScale, s_pitch * 57.2958f, s_yaw * 57.2958f,
+                      s_diagFrames ? (double)s_diagUs / 1000.0 / (double)s_diagFrames : 0.0);
+        s_diagMs = dnow;
+        s_diagFrames = 0;
+        s_diagVoices = s_diagLoud = s_diagSpecies = s_diagLive = 0;
+        s_diagIn = s_diagOut = 0;
+        s_diagLit = 0;
+        s_diagUs = 0;
+    }
+#else
+    // No diagnostics: the frame ends with the blit, as it always did.
+    s_canvas->flush();
+#endif
 }

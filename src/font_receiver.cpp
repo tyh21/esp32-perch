@@ -1,11 +1,22 @@
 #include "font_receiver.h"
 
 #include <Arduino.h>
-#include <SdFat.h>
-#include <SPI.h>
 
 #include "board_config.h"
 #include "display.h"
+
+#if LYREBIRD_HAS_SDMMC
+
+// The SDMMC boards (1.85C / 3.5B) have no SPI SD wiring, so the serial font
+// receiver is unavailable there: the font is copied to the card directly.
+void fontReceiverRun() {
+    Serial.println("FONT_ERROR SDMMC board: copy the font to the card instead");
+}
+
+#else
+
+#include <SdFat.h>
+#include <SPI.h>
 
 SdFs s_sdfat;
 
@@ -144,3 +155,5 @@ void fontReceiverRun() {
         }
     }
 }
+
+#endif  // LYREBIRD_HAS_SDMMC

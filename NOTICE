@@ -1,0 +1,33 @@
+Lyrebird — third-party notices
+================================
+
+Two-finger gesture recogniser (src/gesture.cpp, include/gesture.h)
+------------------------------------------------------------------
+
+Ported from Huetune, by heimumumu:
+
+    https://github.com/heimumumu/ESP32_S3_Touch_LCD_3.5_Huetune
+
+Original file: firmware/main/core.hpp (class mc::Gesture).
+The original work is distributed under the PolyForm Noncommercial License
+1.0.0:
+
+    https://polyformproject.org/licenses/noncommercial/1.0.0
+
+What was kept: the gesture state machine (timing constants, two-contact axis
+classification, split-tap handling, volume/track travel accumulation and the
+two-finger double-tap detector). The only adaptation is the clock — the
+original used esp_timer microseconds, this port uses millis() — plus renaming
+to camelCase members and removal of the host-protocol (framing/CRC) parts that
+this firmware does not use.
+
+Because the upstream licence is noncommercial, this port and any firmware
+build that includes it inherit that restriction. If you redistribute a binary
+built with LYREBIRD gestures enabled on the 3.5B, keep this notice with it.
+
+LCD init table (include/axs15231b_35b_init.h)
+---------------------------------------------
+
+Mechanically converted from Waveshare's official ESP32-S3-Touch-LCD-3.5B BSP
+(lcd_init_cmds[] in components/esp_bsp/bsp_display.c). See the Waveshare
+product documentation and the BSP repository for its licence terms.

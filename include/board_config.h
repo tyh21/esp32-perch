@@ -2,7 +2,119 @@
 
 #include <stdint.h>
 
+// Board pin/config selection.
+//   default          : Waveshare ESP32-S3-Touch-AMOLED-2.16 (CO5300 480x480, CST9220, AXP2101, SPI-SD)
+//   BOARD_LCD185C    : Waveshare ESP32-S3-Touch-LCD-1.85C  (ST77916 360x360, CST816, no PMIC, SDMMC)
+//   BOARD_LCD35B     : Waveshare ESP32-S3-Touch-LCD-3.5B   (AXS15231B 480x320, AXS15231B touch, AXP2101, SDMMC)
+
 namespace board {
+
+#if defined(BOARD_LCD35B)
+
+// ---- ESP32-S3-Touch-LCD-3.5B ----
+// Panel is natively 320x480 portrait with an AXS15231B controller on QSPI.
+// The controller runs at rotation 0 and the UI is laid out for the panel's own
+// 320x480 portrait geometry -- no software rotation, no full-screen blit.
+//
+// Hardware rotation (MADCTL = MX|MV) renders black on this panel, so landscape
+// would require rotating every pixel in software, which cost a full-screen
+// 153600-pixel transfer per frame. Drawing portrait straight to the panel keeps
+// the same fast incremental path the other two boards use.
+constexpr int8_t LCD_SDIO0 = 1;
+constexpr int8_t LCD_SDIO1 = 2;
+constexpr int8_t LCD_SDIO2 = 3;
+constexpr int8_t LCD_SDIO3 = 4;
+constexpr int8_t LCD_SCLK = 5;
+constexpr int8_t LCD_RESET = -1;   // 经 TCA9554 EXIO1 复位
+constexpr int8_t LCD_CS = 12;
+constexpr int16_t LCD_WIDTH = 320;
+constexpr int16_t LCD_HEIGHT = 480;
+constexpr int8_t LCD_BL = 6;       // LEDC ch0 / timer0, 5 kHz, 10 bit
+
+constexpr int8_t IIC_SDA = 8;
+constexpr int8_t IIC_SCL = 7;
+constexpr int8_t TP_INT = -1;
+constexpr int8_t TP_RST = -1;      // 经 TCA9554 EXIO1 复位
+constexpr uint8_t TP_ADDR = 0x3B;  // AXS15231B touch
+
+constexpr int8_t I2S_MCLK = 44;
+constexpr int8_t I2S_BCLK = 13;
+constexpr int8_t I2S_LRCK = 15;
+constexpr int8_t I2S_DOUT = 16;
+constexpr int8_t I2S_DIN = 14;
+constexpr int8_t PA_CTRL = -1;     // 本板无独立功放使能脚（ES8311 直出）
+
+// SD 卡走 SDMMC（1-bit）
+constexpr int8_t SD_CLK = 11;
+constexpr int8_t SD_CMD = 10;
+constexpr int8_t SD_D0 = 9;
+// 旧 SPI 名字占位（本板不用）
+constexpr int8_t SD_SCK = -1;
+constexpr int8_t SD_MISO = -1;
+constexpr int8_t SD_MOSI = -1;
+constexpr int8_t SD_CS = -1;
+
+// 触摸热区（兜底，双指手势为主）：屏幕底部三键条。
+// 竖屏 320x480，底部条从 372 开始到 480（见 ui.cpp 的 BAR_Y/BAR_H），
+// 取条带中线 426 作为热区判定线，三键各占 320/3 宽（split 在 106/107 处）。
+constexpr int16_t TOUCH_HIT_Y = 426;
+constexpr int16_t TOUCH_MODE_Y = 426;
+constexpr int16_t TOUCH_SPLIT_X = 106;
+
+// 触摸坐标映射。面板驱动的 MADCTL 不旋转（rot0），触摸上报的就是面板原生
+// 320x480 RAM 坐标，与 UI 逻辑坐标完全一致 -> 三个开关全部关闭，直通。
+// 若实机上四角实测有偏差，只翻转这里的开关即可（见 buttons.cpp mapPoint）。
+constexpr int16_t TP_RAW_W = 320;
+constexpr int16_t TP_RAW_H = 480;
+constexpr bool TP_SWAP_XY = false;
+constexpr bool TP_MIRROR_X = false;
+constexpr bool TP_MIRROR_Y = false;
+constexpr bool BOARD_HAS_SDMMC = true;
+
+#elif defined(BOARD_LCD185C)
+
+// ---- ESP32-S3-Touch-LCD-1.85C ----
+constexpr int8_t LCD_SDIO0 = 46;
+constexpr int8_t LCD_SDIO1 = 45;
+constexpr int8_t LCD_SDIO2 = 42;
+constexpr int8_t LCD_SDIO3 = 41;
+constexpr int8_t LCD_SCLK = 40;
+constexpr int8_t LCD_RESET = -1;   // 经 TCA9554 EXIO2 复位
+constexpr int8_t LCD_CS = 21;
+constexpr int16_t LCD_WIDTH = 360;
+constexpr int16_t LCD_HEIGHT = 360;
+
+constexpr int8_t IIC_SDA = 11;
+constexpr int8_t IIC_SCL = 10;
+constexpr int8_t TP_INT = 4;
+constexpr int8_t TP_RST = -1;      // 经 TCA9554 EXIO1 复位
+
+constexpr int8_t I2S_MCLK = 2;
+constexpr int8_t I2S_BCLK = 48;
+constexpr int8_t I2S_LRCK = 38;
+constexpr int8_t I2S_DOUT = 47;
+constexpr int8_t PA_CTRL = 15;     // 功放使能（高有效）
+
+// SD 卡走 SDMMC（1-bit）
+constexpr int8_t SD_CLK = 14;
+constexpr int8_t SD_CMD = 17;
+constexpr int8_t SD_D0 = 16;
+// 旧 SPI 名字占位（本板不用）
+constexpr int8_t SD_SCK = -1;
+constexpr int8_t SD_MISO = -1;
+constexpr int8_t SD_MOSI = -1;
+constexpr int8_t SD_CS = -1;
+
+// 触摸热区：屏幕下部（底部三键条）
+constexpr int16_t TOUCH_HIT_Y = 282;
+// 圆屏方向盘式触摸：星图下方=模式，星图上方左右=上一张/下一张
+constexpr int16_t TOUCH_MODE_Y = 284;
+constexpr int16_t TOUCH_SPLIT_X = 180;
+constexpr bool BOARD_HAS_SDMMC = true;
+
+#else
+
+// ---- ESP32-S3-Touch-AMOLED-2.16 (original) ----
 constexpr int8_t LCD_SDIO0 = 4;
 constexpr int8_t LCD_SDIO1 = 5;
 constexpr int8_t LCD_SDIO2 = 6;
@@ -28,4 +140,32 @@ constexpr int8_t SD_SCK = 2;
 constexpr int8_t SD_MISO = 3;
 constexpr int8_t SD_MOSI = 1;
 constexpr int8_t SD_CS = 41;
-}
+
+constexpr int16_t TOUCH_HIT_Y = 398;
+constexpr int16_t TOUCH_MODE_Y = 398;
+constexpr int16_t TOUCH_SPLIT_X = 240;
+
+// 本板无 SDMMC，占位以统一编译
+constexpr int8_t SD_CLK = -1;
+constexpr int8_t SD_CMD = -1;
+constexpr int8_t SD_D0 = -1;
+constexpr bool BOARD_HAS_SDMMC = false;
+
+#endif
+
+}  // namespace board
+
+// 编译期可判定的板级能力（#if 需要全局作用域常量）
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD185C)
+#define LYREBIRD_HAS_SDMMC 1
+#else
+#define LYREBIRD_HAS_SDMMC 0
+#endif
+
+#if defined(BOARD_LCD35B)
+#define LYREBIRD_PA_CTRL_PIN (-1)
+#elif defined(BOARD_LCD185C)
+#define LYREBIRD_PA_CTRL_PIN (15)
+#else
+#define LYREBIRD_PA_CTRL_PIN (46)
+#endif

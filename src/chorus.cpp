@@ -11,6 +11,8 @@
 
 #define BIRDS_PER_SPECIES 4       // roster size on a single-species slot
 #define BIRDS_PER_SPECIES_ALL 2   // ...and per species on the all-birds slot
+#define BIRDS_PER_MIX 2           // individuals per species in the mix/rotation mode
+#define MIX_SPECIES 3             // how many species the mix mode blends
 
 /**
  * The all-birds roster is a *sample*, not the whole corpus.
@@ -122,6 +124,26 @@ static void reseedRoster() {
             int sp = (int)(frand() * SPECIES_COUNT) % SPECIES_COUNT;
             for (int i = 0; i < BIRDS_PER_SPECIES_ALL; i++) {
                 makeIndividual(s_roster[s_rosterN], sp, i, s_rosterN);
+                s_rosterN++;
+            }
+        }
+    } else if (s_mode == MODE_MIX) {
+        // blend the slot species with 1..(MIX_SPECIES-1) random others
+        int sps[MIX_SPECIES];
+        int cnt = 0;
+        sps[cnt++] = s_slot - 1;
+        int guard = 0;
+        while (cnt < MIX_SPECIES && guard++ < 64) {
+            int sp = (int)(frand() * SPECIES_COUNT) % SPECIES_COUNT;
+            bool dup = false;
+            for (int j = 0; j < cnt; j++) {
+                if (sps[j] == sp) { dup = true; break; }
+            }
+            if (!dup) sps[cnt++] = sp;
+        }
+        for (int k = 0; k < cnt; k++) {
+            for (int i = 0; i < BIRDS_PER_MIX; i++) {
+                makeIndividual(s_roster[s_rosterN], sps[k], i, s_rosterN);
                 s_rosterN++;
             }
         }
@@ -255,8 +277,9 @@ void chorusInit() {
 void chorusTick() {
     if (!s_enabled) return;
     bool all = s_slot == 0;
-    if (all || s_mode == MODE_CHORUS) {
-        float rate = all ? SONGS_PER_MINUTE_ALL : SONGS_PER_MINUTE;
+    if (all || s_mode != MODE_SOLO) {
+        float rate = all ? SONGS_PER_MINUTE_ALL
+                         : (s_mode == MODE_MIX ? 18.0f : SONGS_PER_MINUTE);
         uint32_t horizon = millis() + 500;
         while ((int32_t)(s_ambientUntil - horizon) < 0) {
             // exponential inter-arrival = Poisson process
@@ -314,6 +337,7 @@ void chorusSetMode(ChorusMode m) {
     if (m == s_mode || s_slot == 0) return;  // slot 0 is a chorus by definition
     s_mode = m;
     restart();
+    reseedRoster();  // mix mode rebuilds the roster with several species
 }
 
 ChorusMode chorusMode() { return s_mode; }

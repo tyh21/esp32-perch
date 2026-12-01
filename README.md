@@ -53,9 +53,76 @@ Lyrebird 不是一台录音播放器，而是一台物理建模合成器。
 
 TF 使用 SPI2（SCK 2、MISO 3、MOSI 1、CS 41），AMOLED 使用 SPI3。
 
+## 已支持的开发板
+
+同一份源码通过 PlatformIO 的 env 切换板型，引脚与能力差异集中在
+`include/board_config.h` 的一份编译分支里。
+
+| env | 开发板 | 屏幕 | 触摸 | 存储 |
+| --- | --- | --- | --- | --- |
+| `waveshare-amoled-2-16` | ESP32-S3-Touch-AMOLED-2.16 | CO5300 480×480 QSPI | CST9220 | TF，SPI2 |
+| `waveshare-lcd-1-85c` | ESP32-S3-Touch-LCD-1.85C | ST77916 360×360 QSPI | CST816 | SDMMC 1-bit |
+| `waveshare-lcd-3-5b` | ESP32-S3-Touch-LCD-3.5B | AXS15231B 480×320 QSPI | AXS15231B（双点） | SDMMC 1-bit |
+
+### ESP32-S3-Touch-LCD-3.5B
+
+| 部件 | 型号 / 参数 |
+| --- | --- |
+| 屏幕 | AXS15231B，原生 320×480，控制器固定 rotation 0，UI 在 320×480 PSRAM 整屏画布上合成后整帧推送，32 MHz QSPI（SPI2） |
+| 触摸 | AXS15231B 触控（I²C 0x3B），最多同时上报两点 |
+| 音频 | ES8311 编解码器，I²S，板载无独立功放使能脚 |
+| 电源 | AXP2101 |
+| 扩展 | TCA9554 IO 扩展（EXIO1 承担屏幕与触摸复位），SD 卡走 SDMMC |
+
+屏幕背光由 LEDC 提供 PWM 调光（5 kHz、10 位）。复位序列按官方固件只驱动
+TCA9554 的 EXIO1，不触碰其余引脚，避免把用途未知的 EXIO0 拉低。
+
+上电顺序必须是 AXP2101 先建立 ALDO1（3.3 V，供屏幕与触摸）→ TCA9554 发复位
+→ 面板初始化；顺序颠倒会出现背光亮但无图像。
+
+**显示方案：控制器 rot0 + 竖屏 + 整屏画布整帧推送。** 这块面板用 `MADCTL` 做硬件
+rotation 1（`MX|MV`）会黑屏，官方 ESP-IDF 参考工程同样不用硬件旋转。软件旋转出横屏
+也曾跑通，但每帧要做两次合成、整屏搬运 153600 像素，因此同样废弃。
+
+**关键教训：这块面板不能按区域分块直刷。** 把 UI 拆成表头（320×78）、星图（306×236）、
+底栏（320×148）三块分别直刷面板时，三块内容全部堆在屏幕顶部，各自的行偏移完全失效
+——这正是分区写窗口（CASET/RASET）没生效的典型症状。换成每帧推送一张整屏位图就正常了。
+
+现在的做法是在 PSRAM 里分配一块 **320×480 整屏画布**（307200 字节，rotation 0，与面板
+几何完全一致），UI 和星图都画进这块画布，每帧用一次 `draw16bitRGBBitmap(0,0,fb,320,480)`
+整帧推给面板。画布与面板同尺寸同朝向，所以没有任何转置开销。排版分三段：
+
+| 区域 | 内容 |
+| --- | --- |
+| y 0–78 | 居中鸟名（size 3）+ 右上角音量百分比，第二行左侧槽位/状态 |
+| y 78–84 | 通栏音量条 |
+| y 86–364 | 星图带（308×278） |
+| y 372–480 | 三热区卡片条（上一只 / 静音 / 下一只），108 px |
+
+星图带故意拿走底栏让出的 40 像素：星图缩放取 `min(w/310, h/147)`，宽度 306/310 先到
+瓶颈，所以增加高度只会把星场拉长，不会把它缩小。底栏变矮后，兜底触摸判定线
+（`board_config.h` 的 `TOUCH_HIT_Y`）同步移到 426（372–480 的中线）。
+
+头部的 `s_headPixels` 缓冲区由面板宽度推出，`flushHeader()` 每次整块回贴；音量条
+刻意画在缓冲区之外，否则每次读数刷新都会把它擦掉。
+
+这一块板子没有实体按键，全部操作改用双指手势：
+
+| 手势 | 作用 |
+| --- | --- |
+| 双指横滑 | 调整音量，滑过整个屏幕宽度对应 0–100% |
+| 双指纵滑 | 切换上一只 / 下一只鸟 |
+| 双指双击 | 暂停 / 恢复（暂停后轻触即可唤醒屏幕） |
+
+手势引擎移植自 Huetune 的 `core.hpp`，原始许可为 PolyForm Noncommercial 1.0.0，
+署名与许可声明见仓库根目录的 `NOTICE`。
+
+中文字体在 SDMMC 板型上从 TF 卡根目录读取（`/sdcard/NotoSansSC.ttf`），
+不再使用 USB 字体接收器，字体文件需提前复制到卡里。
+
 ## 操作说明
 
-屏幕底部从左到右是“上一只、模式、下一只”三个触摸区域：
+AMOLED-2.16 与 LCD-1.85C 的屏幕底部从左到右是“上一只、模式、下一只”三个触摸区域：
 
 | 区域 | 短按 | 长按 |
 | --- | --- | --- |
@@ -119,6 +186,13 @@ esptool.py --chip esp32s3 write_flash 0x0 \
 工具会将 `assets/fonts/NotoSansSC.ttf` 和 `OFL.txt` 写入 TF 卡根目录，
 并逐块及全文件校验 CRC32。看到两条 `verified` 后，将 `LYREBIRD_FONT_UPLOAD`
 改回 `0`，再烧录正常固件。其他系统请替换为实际串口。
+
+LCD-3.5B 与 LCD-1.85C 走 SDMMC，USB 写入路径不启用。把
+`assets/fonts/NotoSansSC.ttf` 直接复制到 FAT32 卡的根目录（卡内路径
+`/sdcard/NotoSansSC.ttf`）即可。设备启动时会依次尝试
+`/sdcard/NotoSansSC.ttf`、`NotoSansSC[wght].ttf`、`NotoSansCJKsc-Regular.ttf`
+和 `font.ttf`；找不到时界面自动回落到英文点阵字体，串口会打印
+`font: SD_MMC mount FAILED` 或 `font: cannot load ...`。
 
 ## 从源码构建
 
@@ -226,3 +300,20 @@ python3 tools/preview_galaxy.py --out galaxy-preview
 - Arduino_GFX、SensorLib 和 XPowersLib 保留各自上游许可证。
 
 更详细的移植记录、验证数据和待办事项见 [HANDOFF.md](HANDOFF.md)。
+
+## 常用命令速查
+
+把命令里的 env 换成目标开发板即可（`waveshare-amoled-2-16`、
+`waveshare-lcd-1-85c`、`waveshare-lcd-3-5b`）。
+
+| 用途 | 命令 |
+| --- | --- |
+| 编译 | `pio run -e waveshare-lcd-3-5b` |
+| 烧录 | `pio run -e waveshare-lcd-3-5b -t upload` |
+| 编译+烧录+监视 | `pio run -e waveshare-lcd-3-5b -t upload -t monitor` |
+| 串口监视 | `pio device monitor -e waveshare-lcd-3-5b -p COM7 -b 115200` |
+| 查看串口 | `pio device list` |
+| 清理本 env 编译 | `pio run -e waveshare-lcd-3-5b -t clean` |
+| 清理全部 env | `pio run -t clean` |
+| 擦除整片 Flash | `pio run -e waveshare-lcd-3-5b -t erase` |
+| 彻底重建 | 删掉 `.pio\build\waveshare-lcd-3-5b` 再编译 |

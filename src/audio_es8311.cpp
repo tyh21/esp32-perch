@@ -10,7 +10,12 @@
 
 #define BLOCK_LEN 256
 #define AUDIO_TASK_PRIO 3
-#define AUDIO_TASK_CORE 1
+// Core 0, not 1. The Arduino main loop runs on core 1 at priority 1, and on this
+// board the render task at priority 3 was starving it: with any voice singing the
+// UI dropped from 24 fps to 1-3 fps, and went straight back to 24 fps once the
+// last voice released. The synth has to keep the I2S fed either way, so give it a
+// core of its own rather than letting it compete with the drawing.
+#define AUDIO_TASK_CORE 0
 #define CODEC_VOLUME 85
 
 static I2SClass s_i2s;
@@ -32,7 +37,9 @@ static void audioFault(const char* reason) {
     s_idleAck = true;
     s_load = 1.0f;
     if (s_codec) es8311_voice_mute(s_codec, true);
-    digitalWrite(board::PA_CTRL, LOW);
+#if LYREBIRD_PA_CTRL_PIN >= 0
+    digitalWrite(LYREBIRD_PA_CTRL_PIN, LOW);
+#endif
     Serial.printf("audio fault: %s\n", reason);
 }
 
@@ -101,8 +108,11 @@ void audioInit() {
     syrinxInit(AUDIO_SAMPLE_RATE);
     memset(s_silence, 0, sizeof(s_silence));
 
-    pinMode(board::PA_CTRL, OUTPUT);
-    digitalWrite(board::PA_CTRL, LOW);
+    // The 3.5B has no amplifier-enable pin: ES8311 drives the speaker directly.
+#if LYREBIRD_PA_CTRL_PIN >= 0
+    pinMode(LYREBIRD_PA_CTRL_PIN, OUTPUT);
+    digitalWrite(LYREBIRD_PA_CTRL_PIN, LOW);
+#endif
 
     s_i2s.setPins(board::I2S_BCLK, board::I2S_LRCK, board::I2S_DOUT, -1, board::I2S_MCLK);
     const bool i2sOk = s_i2s.begin(
@@ -140,7 +150,9 @@ void audioSetRunning(bool on) {
             return;
         }
         es8311_voice_mute(s_codec, false);
-        digitalWrite(board::PA_CTRL, HIGH);
+#if LYREBIRD_PA_CTRL_PIN >= 0
+        digitalWrite(LYREBIRD_PA_CTRL_PIN, HIGH);
+#endif
         s_running = true;
         return;
     }
@@ -156,7 +168,9 @@ void audioSetRunning(bool on) {
         return;
     }
     es8311_voice_mute(s_codec, true);
-    digitalWrite(board::PA_CTRL, LOW);
+#if LYREBIRD_PA_CTRL_PIN >= 0
+    digitalWrite(LYREBIRD_PA_CTRL_PIN, LOW);
+#endif
 }
 
 void audioSetVolume(float v) {

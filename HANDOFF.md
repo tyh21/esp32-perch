@@ -1,7 +1,154 @@
-# HANDOFF — Lyrebird for Waveshare ESP32-S3-Touch-AMOLED-2.16
+# HANDOFF — Lyrebird for Waveshare ESP32-S3 boards
 
-Current state only. This edition intentionally supports one board and drops Fire/CoreS3,
-M5Unified and their media/flasher variants.
+Current state only. This edition supports three Waveshare ESP32-S3 boards through
+PlatformIO envs (`waveshare-amoled-2-16`, `waveshare-lcd-1-85c`, `waveshare-lcd-3-5b`)
+and still drops Fire/CoreS3, M5Unified and their media/flasher variants.
+
+## Multi-board layout
+
+Board differences live in a single compile-time branch of `include/board_config.h`
+(`BOARD_LCD35B`, `BOARD_LCD185C`, default AMOLED). Everything else keys off the
+globals it exports: `board::LCD_*`, `board::TP_*`, `board::SD_*`,
+`LYREBIRD_HAS_SDMMC` and `LYREBIRD_PA_CTRL_PIN`.
+
+| env | panel | touch | storage | notes |
+| --- | --- | --- | --- | --- |
+| `waveshare-amoled-2-16` | CO5300 480×480, SPI3 | CST9220 | TF on SPI2, `SdFat` + USB font push | baseline |
+| `waveshare-lcd-1-85c` | ST77916 360×360, SPI2 | CST816 on `0x15` | SDMMC 1-bit | TCA9554 EXIO1/EXIO2 resets |
+| `waveshare-lcd-3-5b` | AXS15231B 480×320, SPI2, LEDC backlight | AXS15231B on `0x3B`, two contacts | SDMMC 1-bit | gesture-only input |
+
+### LCD-3.5B specifics
+
+- Panel is natively 320×480 and the controller is kept at **rotation 0**. Hardware
+  rotation 1 (`MADCTL = MX|MV`) renders black on this panel, and the vendor ESP-IDF
+  reference project (`esp32-s3-webradio-podcast`) also avoids MADCTL rotation.
+- **The UI is composed in a full-screen PSRAM canvas and pushed as ONE bitmap per
+  frame.** `boardDisplayBegin()` allocates a 320×480 `PsramCanvas` (307200 bytes, octal
+  PSRAM) at rotation 0 — the panel's own geometry, so `Arduino_Canvas::flush()` becomes a
+  plain full-frame `draw16bitRGBBitmap(0, 0, fb, 320, 480)` with no transposition anywhere.
+  `displayGfx()` returns that canvas, `displayFlush()` calls its `flush()`, and
+  `galaxyInit()` composites its band INTO it via `displaySurface()`.
+- **Why: sub-rectangle blits do not address the panel correctly.** Drawing the UI straight
+  to the panel as separate regions (320×78 header, 306×236 band, 320×148 card bar) put every
+  region at the TOP of the screen instead of at its own Y offset — the characterising
+  symptom of a partial-address-window write going wrong. Hardware confirmed it twice: the
+  earlier landscape build, which pushed one full-frame bitmap, filled the whole screen
+  correctly; and this portrait full-frame canvas fixed it immediately. Both init tables
+  (`LYREBIRD_35B_VANILLA` 0 and 1) produced the identical wrong picture, which is how the
+  init table was ruled out. **Do not go back to per-region blits on this board** — if a
+  region needs updating, redraw into the canvas and flush the frame.
+- The cost is one 307200-byte PSRAM buffer plus ~19 ms per full-frame transfer at 32 MHz
+  (307200 bytes). Measured frame rate stays usable with the two glyph caches below in
+  place; before that fix the same full-frame path crawled at 2 fps, which is what made the
+  portrait-direct path look attractive in the first place.
+- **Canvas argument order is a trap** (kept here because the same mistake is easy to make
+  again if a rotated surface is ever reintroduced). `Arduino_Canvas(w, h, output, x, y, r)`
+  takes the *raw panel* dimensions and then applies rotation, and `setRotation(1)` swaps
+  `_width`/`_height`. A 480×320 logical landscape surface on this 320×480 panel is built as
+  `PsramCanvas(320, 480, &s_gfx, 0, 0, 1)`; passing `(480, 320, r1)` yields a 320-wide
+  stride with 480-wide drawing and writes past the framebuffer. `PsramCanvas` now has a
+  single 6-argument constructor: an implicit "draw to the panel" overload made
+  `new PsramCanvas(W, H, 0, 0, 0)` ambiguous and silently picked the wrong one.
+- `galaxyInit()` builds the band canvas with `&displaySurface()` as its output, so the band
+  is drawn into its own PSRAM buffer at the band's coordinates and composited into the
+  full frame that `displayFlush()` pushes. On the other two boards `displaySurface()` is
+  the panel itself, so their behaviour is unchanged.
+- **Two glyph caches, not one (the 2026-12-01 low-fps fix).** `cachedGlyph()` used to
+  serve only `size == 2`; every other size rendered on the fly through
+  `FT_Load_Char(FT_LOAD_RENDER)`, which costs ~31 ms per glyph on this board. The
+  portrait readout line is size 1 (`readSize = 1`, 12 px) and changes at up to ~25 Hz,
+  so the UI spent up to ~640 ms per second in `uiFrame()` and dropped to 1–2 fps
+  whenever any voice was active (measured: `loop: n=2 ... ui=637 ms glyphs=20`).
+  `chinese_text.cpp` now keeps a separate `s_glyphCache1[64]` filled at
+  `fontPixels(1)`, with its own `s_cache1Height`/`s_cache1Baseline`; `renderText()` and
+  `chineseTextWidth()` both route through `cachedGlyph()`, so widths and bitmaps stay
+  consistent. After the fix: 23–25 fps with voices active, `glyphs=0` in the diag log,
+  `ui` down from 637 ms to 6–15 ms. `ensureGlyphCache()` builds both caches from the
+  same character set, so nothing renders on the fly unless a glyph is genuinely missing.
+- Diagnostic counters (enabled with `-DLYREBIRD_GALAXY_DIAG=1`): `loop:` lines carry
+  `n` (loops/s), `touch`/`chorus`/`chrome`/`frame`/`ui` (average ms per loop) and
+  `glyphs` (on-the-fly FT renders per second, from `g_fontGlyphRenders` in
+  `chinese_text.cpp`). `uiInit()` prints an `ui layout:` line with every region's
+  coordinates so band/header overlap can be read straight off the log.
+- Portrait layout, from `src/ui.cpp` (BOARD_LCD35B branch): header 0–78 (centred size-3
+  name with a volume percentage at the top right; second line slot/state left,
+  voices/DSP right), volume bar 78–84, band 86–364 (308×278), three-zone card bar
+  372–480 (108 px tall). `s_headPixels` is sized from `board::LCD_WIDTH`, not a
+  hard-coded 480. The band was deliberately given the 40 px the card bar gave up: the
+  galaxy's `pixelScale` is `min(w/310, h/147)` and this width binds first (306/310), so
+  extra height lengthens the star field instead of shrinking it. `TOUCH_HIT_Y` in
+  `board_config.h` tracks the card bar (now 426, the middle of 372–480).
+- The volume bar is drawn **outside** the header buffer on purpose: `flushHeader()`
+  re-blits the whole header on every readout change and would otherwise erase the bar.
+- Header budget is checked against the renderer's line boxes (size1 ≈ 17 px, size2 ≈ 30,
+  size3 ≈ 49) because `chineseTextDrawBuffer()` drops any glyph run where
+  `y + lineHeight > bufferHeight`. 4+49 = 53 and 56+17 = 73 both fit inside 78.
+- The panel bus runs at **32 MHz** (`s_gfx.begin()` with no argument —
+  `Arduino_AXS15231B::begin()` defaults to 32 MHz and its source calls that the maximum
+  supported speed). Forcing 40 MHz corrupted init/pixel writes and produced a black panel.
+- Backlight is switched on immediately after a successful `begin()`, before any drawing,
+  matching the vendor `08_gfx_helloworld` sketch. Leaving it at 0 until the end of
+  `boardDisplayBegin()` made the self-test image look black.
+- Power-up order is AXP2101 (ALDO1 = 3.3 V) → TCA9554 reset pulse → panel init. Reversing
+  it gives a lit backlight with no image.
+- `include/axs15231b_35b_init.h` is the vendor init table with `0x29` (DISPON) plus a
+  20 ms delay appended, because `tftInit()` never sends DISPON.
+- Backlight is LEDC timer 0, 5 kHz, 10-bit; `displaySetBrightness()` maps 0..255 onto
+  0..1023.
+- Reset goes through TCA9554 EXIO1 only. `tcaSetPin1Output()` does a read-modify-write
+  on the config and output registers, because the chip replaces the whole port on every
+  write. This mirrors the factory ESP-IDF sequence (`set_dir(PIN_1, OUTPUT)` → 0 →
+  100 ms → 1 → 200 ms). EXIO0 is deliberately never driven: the vendor firmware does not
+  touch it either, and the Arduino demo's extra high pulse before the low one is not
+  reproduced.
+- Touch reports native RAM coordinates (portrait), which now match the UI's logical
+  frame one-to-one, so `TP_SWAP_XY = false`, `TP_MIRROR_X = false`, `TP_MIRROR_Y = false`
+  (pass-through). These are theory until the four corners are tapped on hardware; the
+  flags are constants in `board_config.h` so one can be flipped without touching code.
+  Hot zones: `TOUCH_HIT_Y = 400`, `TOUCH_SPLIT_X = 106`.
+- Readout text uses size 1 with `NAME_MAX_W 240`; the 78 px header cannot fit a size-3
+  name plus a size-2 sub-line, and a right-aligned size-2 string would start at a
+  negative x and be dropped by `chineseTextDrawBuffer()`.
+- `src/galaxy.cpp` has a temporary `LYREBIRD_GALAXY_DIAG` switch (default 0) that latches
+  per-second peaks and prints one `galaxy diag:` line a second:
+
+  ```
+  galaxy diag: 23fps voices=3 loud=2 species=2 live=2 in=87 out=0 lit=14406/72216 band=306x236 scale=1.60 pitch=41 yaw=205
+  ```
+
+  The first field is **fps** (frames in the last second). `in`/`out` are live points that
+  project inside / outside the band: `live>0` but `in=0` means the threads exist and the
+  camera is simply not looking at them, a different bug from `live=0`. `pitch`/`yaw` are
+  degrees, so the drift can be seen moving. One silent frame after boot always reads
+  `lit=0`, so a single sample is not evidence of a blank band. `msf` is the average whole
+  frame time including the band flush; it was a steady ~24 ms whether the loop ran at
+  24 fps or 2 fps, which is what ruled the band renderer out of the low-fps hunt.
+- **Camera drift advances by elapsed time, not frame count.** It used to add a fixed
+  `0.04 s` worth of rotation per frame on the assumption the loop kept 25 Hz. On this
+  board it did not, so pitch crept forward a few thousandths of a radian per second and
+  the corpus stayed at its boot pose with most anchors off the top of the band. `dt` is
+  now measured from `millis()` and clamped at 0.25 s, so a stall cannot snap the camera
+  through a quarter turn in one frame.
+- No PA enable pin; ES8311 drives the speaker directly, so `LYREBIRD_PA_CTRL_PIN` is -1
+  and the audio driver compiles the PA calls out.
+- SDMMC boards read the font from the card and do not compile `font_receiver.cpp`
+  (`LYREBIRD_HAS_SDMMC`), because the USB receiver needs `SdFat`.
+
+### Gesture engine (LCD-3.5B)
+
+`src/gesture.cpp` is a port of Huetune `firmware/main/core.hpp` (author
+heimumumu, PolyForm Noncommercial 1.0.0 — see `NOTICE`). Timestamps were changed from
+microseconds to milliseconds; the engine lives in `namespace gesture` and is driven by
+`buttonsUpdate()`. Mapping in `main.cpp`:
+
+- two-finger horizontal swipe → volume, anchored to the volume at gesture start and
+  scaled by `x / LCD_WIDTH * GESTURE_VOL_SPAN` (1.0);
+- two-finger vertical swipe ≥ 60 px → previous/next bird slot;
+- two-finger double tap → pause/resume;
+- any contact wakes a darkened screen and resets the engine so the wake tap is not
+  replayed as a tap or long press.
+
+The legacy three-zone API still exists on this board but always returns "not pressed".
 
 ## Frozen sources
 
@@ -52,6 +199,39 @@ The Homebrew PlatformIO on this machine uses Python 3.15.2, which pioarduino 55.
 rejects. `.venv` therefore contains PlatformIO 6.2.0 on Python 3.14 plus the dependencies
 listed in `tool-esptoolpy/esptool.egg-info/requires.txt`. `.venv/` is ignored. The packaging
 script prefers it automatically.
+
+### Multi-board build results
+
+All three envs compile clean on the Windows build host (PlatformIO in
+`C:\Users\tyh21\.platformio\penv`, logs `build_35b.log`, `build_185c.log`,
+`build_amoled.log`). No warnings or errors remain after moving the `<SdFat.h>` include in
+`font_receiver.cpp` into its non-SDMMC branch.
+
+| env | RAM | flash |
+| --- | --- | --- |
+| `waveshare-lcd-3-5b` | 187180 / 327680 (57.1%) | 2006459 / 16777216 (12.0%) |
+| `waveshare-lcd-1-85c` | 136920 / 327680 (41.8%) | 1966312 / 16777216 (11.7%) |
+| `waveshare-amoled-2-16` | 244912 / 327680 (74.7%) | 1943852 / 16777216 (11.6%) |
+
+The LCD-3.5B env **has** been flashed and visually confirmed. Confirmed on hardware:
+
+- Full 320×480 portrait fills the panel, every region at its own Y offset, card bar complete.
+  This is what the full-frame canvas fixed; see the 3.5B notes above.
+- 23–25 fps with voices active after the second glyph cache landed — **that number was
+  measured on the old per-region blit path and no longer applies.** The full-frame push
+  costs one 307200-byte transfer per frame, and the measured steady state on hardware is
+  now **17–18 fps** (`loop: n=17..18 ... frame=53..57 ms ui=53..57 ms glyphs=0`). The
+  glyph caches are doing their job (`glyphs=0` after warm-up); the time is in the
+  transfer. This is the accepted trade for a correct picture: 40 MHz was tried and
+  black-screens the panel, and per-region blits are what caused the geometry fault.
+- SD_MMC mount, `/NotoSansSC.ttf` load, 103 + 64 glyph caches built.
+- AXP2101 alive at 0x4A with ALDO1 at 3300 mV; AXS15231B touch responds at 0x3B.
+
+Still owed on hardware: touch corner mapping (`TP_SWAP_XY`/`TP_MIRROR_X`/`TP_MIRROR_Y` are
+all false by inference from the rotation-0 panel, not yet measured at all four corners),
+backlight PWM range, two-contact reporting and the gesture thresholds (volume span, 60 px
+track swipe, double-tap mute). The card-bar touch fallback line was moved to 426 when the
+bar shrank (372–480), and has not been re-tested against the gesture layer.
 
 ## Hardware implementation
 
@@ -176,7 +356,8 @@ Not yet established by those tests:
 
 ## Deliberate non-goals
 
-Fire/CoreS3 compatibility, IMU, RTC, microphone, Wi-Fi features, OTA, species search,
-new audio features and deployment of the flasher. TF storage is used only for the Chinese font
-and its license. No automatic commit, push or deployment is
-part of the port.
+Fire/CoreS3 compatibility, IMU (the 3.5B's QMI8658 is unused), RTC (PCF85063 unused),
+microphone, Wi-Fi features, OTA, species search, new audio features and deployment of the
+flasher. TF storage is used only for the Chinese font and its license. Single-finger press
+zones are not re-implemented on the 3.5B: that board is gesture-only by design. No automatic
+commit, push or deployment is part of the port.
