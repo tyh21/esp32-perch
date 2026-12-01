@@ -306,6 +306,10 @@ python3 tools/preview_galaxy.py --out galaxy-preview
 把命令里的 env 换成目标开发板即可（`waveshare-amoled-2-16`、
 `waveshare-lcd-1-85c`、`waveshare-lcd-3-5b`）。
 
+1.85 寸圆屏	waveshare-lcd-1-85c
+3.5B	waveshare-lcd-3-5b
+2.16 AMOLED	waveshare-amoled-2-16
+
 | 用途 | 命令 |
 | --- | --- |
 | 编译 | `pio run -e waveshare-lcd-3-5b` |
