@@ -29,6 +29,8 @@
 #include "st77916_lcd185c_init.h"
 #elif defined(BOARD_LCD35B)
 #include "axs15231b_35b_init.h"
+#elif defined(BOARD_RLCD42)
+#include "st7305_panel.h"
 #endif
 
 // ---- buses / panels ----
@@ -132,6 +134,13 @@ static void pulseResetBit(uint8_t bit) {
     s_tcaOut &= (uint8_t)~bit; tcaWrite(0x01, s_tcaOut); delay(30);
     s_tcaOut |= bit;           tcaWrite(0x01, s_tcaOut); delay(150);
 }
+#elif defined(BOARD_RLCD42)
+
+// ---- ESP32-S3-RLCD-4.2 (ST7305, 400x300 单色全反射屏) ----
+// 面板只有黑白两级（1 bpp）而且没有背光，所以 UI 画在整屏 PSRAM 画布里，
+// displayFlush() 再把整帧抖动成 1 bpp、按厂商排布打包后一次推给面板。
+static St7305Panel s_panel(board::LCD_WIDTH, board::LCD_HEIGHT);
+static PsramCanvas* s_canvas = nullptr;
 #else
 static Arduino_CO5300 s_gfx(
     &s_bus, board::LCD_RESET, 0, board::LCD_WIDTH, board::LCD_HEIGHT, 0, 0, 0, 0);
@@ -351,6 +360,26 @@ bool boardDisplayBegin() {
     if (ok) s_gfx.fillScreen(RGB565_BLACK);
     digitalWrite(PIN_BL, 1);
     return ok;
+#elif defined(BOARD_RLCD42)
+    // ST7305：复位 + 初始化命令表 + 先刷一帧全白，确认面板已经点亮。
+    const bool ok = s_panel.begin(10000000);   // 厂商 10_FactoryProgram demo 用的 10 MHz
+    if (!ok) {
+        Serial.println("display: ST7305 初始化失败");
+        return false;
+    }
+    // 整屏画布（400x300x2 = 240000 字节，走 octal PSRAM）。
+    // 输出目标写明是面板，避免命中 PsramCanvas 那个有歧义的构造重载。
+    s_canvas = new PsramCanvas(board::LCD_WIDTH, board::LCD_HEIGHT,
+                               (Arduino_G*)&s_panel, 0, 0, 0);
+    const bool canvasOk = s_canvas && s_canvas->begin();
+    Serial.printf("display: %dx%d 整帧画布 %s（%u PSRAM free）\n",
+                  board::LCD_WIDTH, board::LCD_HEIGHT,
+                  canvasOk ? "ok" : "FAILED", (unsigned)ESP.getFreePsram());
+    if (!canvasOk) {
+        delete s_canvas;
+        s_canvas = nullptr;
+    }
+    return true;
 #else
     if (!s_gfx.begin()) return false;
     s_bus.writeC8D8(0x36, 0xA0);
@@ -370,14 +399,19 @@ bool boardDisplayBegin() {
 
 #if defined(BOARD_LCD35B)
 Arduino_GFX& displayGfx() { return s_canvas ? (Arduino_GFX&)*s_canvas : (Arduino_GFX&)s_gfx; }
+#elif defined(BOARD_RLCD42)
+// UI 一律画在整屏画布上；画布没建起来时退回面板对象（此时绘制是空操作）。
+Arduino_GFX& displayGfx() { return s_canvas ? (Arduino_GFX&)*s_canvas : (Arduino_GFX&)s_panel; }
 #else
 Arduino_GFX& displayGfx() { return s_gfx; }
 #endif
 Arduino_ESP32QSPI& displayBus() { return s_bus; }
 
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
 // Push the composed frame. Arduino_Canvas::flush() calls the panel's
-// draw16bitRGBBitmap(0, 0, framebuffer, 320, 480) - one full-frame transfer.
+// draw16bitRGBBitmap(0, 0, framebuffer, w, h) - one full-frame transfer.
+// On the RLCD-4.2 that call is what dithers the frame down to 1 bpp and
+// pushes it to the ST7305.
 void displayFlush() { if (s_canvas) s_canvas->flush(); }
 #else
 // No intermediate surface to push: drawing already went to the panel. Kept as a
@@ -392,6 +426,8 @@ void displayFlush() {}
 Arduino_G& displaySurface() {
 #if defined(BOARD_LCD35B)
     return s_canvas ? (Arduino_G&)*s_canvas : (Arduino_G&)s_gfx;
+#elif defined(BOARD_RLCD42)
+    return s_canvas ? (Arduino_G&)*s_canvas : (Arduino_G&)s_panel;
 #else
     return (Arduino_G&)s_gfx;
 #endif
@@ -400,7 +436,7 @@ Arduino_G& displaySurface() {
 // Only the canvas keeps a readable copy of the frame; the other boards write
 // through to an SPI panel, so there is nothing to hand back.
 uint16_t* displayFrameBuffer() {
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
     return s_canvas ? s_canvas->getFramebuffer() : nullptr;
 #else
     return nullptr;
@@ -414,12 +450,26 @@ void displaySetBrightness(uint8_t value) {
     ledcWrite(board::LCD_BL, (uint32_t)value * 1023u / 255u);
 #elif defined(BOARD_LCD185C)
     digitalWrite(PIN_BL, value > 0 ? HIGH : LOW);
+#elif defined(BOARD_RLCD42)
+    // 全反射屏没有背光，亮度不可调（屏幕靠环境光成像），这里直接忽略。
+    (void)value;
 #else
     s_gfx.setBrightness(value);
 #endif
 }
 
+#if defined(BOARD_RLCD42)
+uint32_t displayPanelFrames() { return s_panel.framesPushed(); }
+uint32_t displayPanelLastFrameMs() { return s_panel.lastFrameMs(); }
+uint32_t displayPanelLastPackMs() { return s_panel.lastPackMs(); }
+#endif
+
 void displaySetSleep(bool sleep) {
+#if defined(BOARD_RLCD42)
+    if (sleep) s_panel.displayOff();
+    else s_panel.displayOn();
+#else
     if (sleep) s_gfx.displayOff();
     else s_gfx.displayOn();
+#endif
 }

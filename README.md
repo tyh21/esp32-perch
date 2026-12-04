@@ -67,6 +67,65 @@ TF 使用 SPI2（SCK 2、MISO 3、MOSI 1、CS 41），AMOLED 使用 SPI3。
 | `waveshare-amoled-2-16` | ESP32-S3-Touch-AMOLED-2.16 | CO5300 480×480 QSPI | CST9220 | TF，SPI2 |
 | `waveshare-lcd-1-85c` | ESP32-S3-Touch-LCD-1.85C | ST77916 360×360 QSPI | CST816 | SDMMC 1-bit |
 | `waveshare-lcd-3-5b` | ESP32-S3-Touch-LCD-3.5B | AXS15231B 480×320 QSPI | AXS15231B（双点） | SDMMC 1-bit |
+| `waveshare-rlcd-4-2` | ESP32-S3-RLCD-4.2 | ST7305 400×300 单色 SPI | 无（KEY / BOOT 键） | 无（未接线） |
+
+### ESP32-S3-RLCD-4.2
+
+| 部件 | 型号 / 参数 |
+| --- | --- |
+| 屏幕 | 4.2 吋全反射式单色屏（Sitronix ST7305），300×400 原生、横向 400×300，1 bpp 黑白，**没有背光**，靠环境光成像 |
+| 触摸 | 无（触摸版另有 CST836U，本工程未启用） |
+| 音频 | ES8311 编解码器 + ES7210 双麦，I²S，功放使能 46 |
+| 电源 | 无 PMIC（18650 由分立电路管理） |
+| 按键 | 板载 KEY（GPIO18）与 BOOT（GPIO0） |
+
+**显示方案：整屏 RGB565 画布 + 抖动压成 1 bpp 后整帧推送。**
+这块屏只有黑白两级，控制器也不是常见的那几款：GRAM 按 12 像素一个列单位、
+2 行一个行单位组织，写进去的字节是「2 列 × 4 行 8 个像素压成 1 字节」的特殊排布，
+和 `draw16bitRGBBitmap` 的 RGB565 完全不是一回事。
+
+驱动 `src/st7305_panel.cpp` 照抄厂商固件（`10_FactoryProgram` 的 `display_bsp.cpp`
+与同名 BSP 工程）的初始化命令表、复位时序和整帧写入方式；UI 仍然画在 PSRAM 的
+400×300 RGB565 整屏画布上，推屏前再用 8×8 Bayer 有序抖动压成 1 bit，
+按厂商排布打包成 15000 字节，一次 `0x2C` 写完。
+
+| 引脚 | 功能 |
+| --- | --- |
+| GPIO11 / GPIO12 | SCK / MOSI（SPI，5 MHz） |
+| GPIO5 | D/C（低=命令，高=数据） |
+| GPIO40 | CS |
+| GPIO41 | RST（50 ms 高 → 20 ms 低 → 50 ms 高） |
+| GPIO6 | TE（本工程未使用） |
+
+| 区域 | 内容 |
+| --- | --- |
+| y 0–76 | 鸟名（size 3）+ 右上角音量百分比，第二行左侧槽位/状态、右侧声音数/DSP |
+| y 76–82 | 通栏音量条 |
+| y 86–224 | 星图带（388×138） |
+| y 232–300 | 三格卡片条（上一只 / 无触摸 / 下一只），68 px |
+
+**这块屏的界面只用纯黑/纯白。** 1 bpp 面板没有中间灰，原来的深蓝灰表头
+（`0x18E3`）会被有序抖动打散成点阵，看着像坏屏，所以这块板单独一套配色：
+背景压黑、文字/线条/星点亮起。星图那种"暗背景 + 稀疏亮点"正好是单色屏
+最合适的观感。
+
+**中文字体不在固件里。** `NotoSansSC.ttf` 有 17.7 MB，而 app 分区只有 3 MB，
+塞不进去。板载 microSD 走 SDMMC（CLK 38 / CMD 21 / D0 39），把
+`assets/fonts/NotoSansSC.ttf` 拷到卡根目录，开机会自动加载；没放字体时界面
+退回英文标签（串口心跳里的 `font=0`）。
+
+按键只有两个，所以操作方式也跟着变：
+
+| 按键 | 作用 |
+| --- | --- |
+| KEY（GPIO18）短按 | 上一只鸟 |
+| KEY（GPIO18）长按 | 减音量 |
+| BOOT（GPIO0）短按 | 下一只鸟 |
+| BOOT（GPIO0）长按 | 增音量 |
+
+触摸版的第三个热区（模式 / 暂停）在这块板上没有物理键，模式切换暂时只能用串口
+`sched` / `settings` 命令。屏幕没有背光，所以「亮度」不可调，界面里的音量条与
+背光无关。
 
 ### ESP32-S3-Touch-LCD-3.5B
 
@@ -372,11 +431,12 @@ python3 tools/preview_galaxy.py --out galaxy-preview
 ## 常用命令速查
 
 把命令里的 env 换成目标开发板即可（`waveshare-amoled-2-16`、
-`waveshare-lcd-1-85c`、`waveshare-lcd-3-5b`）。
+`waveshare-lcd-1-85c`、`waveshare-lcd-3-5b`、`waveshare-rlcd-4-2`）。
 
 1.85 寸圆屏	waveshare-lcd-1-85c
 3.5B	waveshare-lcd-3-5b
 2.16 AMOLED	waveshare-amoled-2-16
+4.2 吋全反射单色屏	waveshare-rlcd-4-2
 
 | 用途 | 命令 |
 | --- | --- |
@@ -389,3 +449,38 @@ python3 tools/preview_galaxy.py --out galaxy-preview
 | 清理全部 env | `pio run -t clean` |
 | 擦除整片 Flash | `pio run -e waveshare-lcd-3-5b -t erase` |
 | 彻底重建 | 删掉 `.pio\build\waveshare-lcd-3-5b` 再编译 |
+
+## ESP32-S3-RLCD-4.2 编译与烧录
+
+4.2 吋全反射单色屏（ST7305，400×300，1 bpp）这块板的完整流程：
+
+```bash
+# 1) 编译（16MB flash / 8MB octal PSRAM）
+pio run -e waveshare-rlcd-4-2
+
+# 2) 烧录（本机是 macOS，Windows 上把端口换成 COM12）
+pio run -e waveshare-rlcd-4-2 -t upload --upload-port /dev/cu.usbmodem1301
+
+# 3) 看串口心跳（每 5 秒一行：字体/音量/槽位/已推帧数/打包与传输耗时）
+pio device monitor -e waveshare-rlcd-4-2 -p /dev/cu.usbmodem1301 -b 115200
+```
+
+Windows 上如果 `pio run -t upload` 卡住，直接用 esptool 烧（更快更稳）：
+
+```bat
+cd /d D:\esp32-perch\.pio\build\waveshare-rlcd-4-2
+set PYTHONIOENCODING=utf-8
+C:\Users\tyh21\.platformio\penv\Scripts\esptool.exe --port COM12 --baud 921600 ^
+  write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0x10000 firmware.bin
+```
+
+常用开关（在 `platformio.ini` 的 `build_flags` 里加）：
+
+| 宏 | 作用 |
+| --- | --- |
+| `-DLYREBIRD_RLCD42_SELFTEST=1` | 开机 12 秒依次显示 全白 / 全黑 / 棋盘 / 竖条纹，用来判断"面板没被驱动"还是"画面内容不对" |
+| `-DLYREBIRD_RLCD42_INVERT=1` | 整体反色（亮底暗字）。默认 0（暗底亮字）——反色会把星图的暗星变成亮底亮点，整片星图会消失 |
+| `-DLYREBIRD_GALAXY_DIAG=1` | 打印星图诊断行（fps / 声部数 / 星点亮点数 / 带宽） |
+
+中文界面需要把 `assets/fonts/NotoSansSC.ttf` 拷到板载 microSD 卡根目录
+（开机自动加载，卡在 `/sdcard/NotoSansSC.ttf`）；没放字体时界面退回英文标签。

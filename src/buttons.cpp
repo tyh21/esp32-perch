@@ -95,6 +95,84 @@ gesture::Point* buttonsRawPoints(int* count) {
     return s_points;
 }
 
+#elif defined(BOARD_RLCD42)
+
+// ---- ESP32-S3-RLCD-4.2: 两个物理按键，没有触摸 ----
+// KEY  (GPIO18, 低有效): 短按 = 上一只，长按 = 减音量  -> BTN_A
+// BOOT (GPIO0,  低有效): 短按 = 下一只，长按 = 增音量  -> BTN_C
+//
+// 触摸版有三个逻辑区，这块板只有两个物理键，BTN_B（模式/暂停）暂时没有触发源，
+// 界面上的卡片条也按实际能按的键来写。
+namespace {
+
+constexpr uint32_t DEBOUNCE_MS = 30;
+
+struct Key {
+    bool raw = false;
+    bool down = false;
+    bool released = false;
+    uint32_t rawSince = 0;
+    uint32_t downSince = 0;
+
+    void update(uint32_t now, bool pressed) {
+        released = false;
+        if (pressed != raw) {
+            raw = pressed;
+            rawSince = now;
+        }
+        if (down != raw && now - rawSince >= DEBOUNCE_MS) {
+            down = raw;
+            if (down) downSince = now;
+            else released = true;
+        }
+    }
+
+    bool pressedFor(uint32_t now, uint32_t duration) const {
+        return down && now - downSince >= duration;
+    }
+
+    bool takeRelease() {
+        const bool value = released;
+        released = false;
+        return value;
+    }
+};
+
+constexpr int KEY_BTN_PIN = 18;   // 板载 KEY
+constexpr int BOOT_BTN_PIN = 0;   // 板载 BOOT（复用成第二个功能键）
+// 注意：别用 BOOT_PIN / KEY_PIN 这两个名字，Arduino 核心里已经有同名宏。
+
+Key s_key;    // BTN_A
+Key s_boot;   // BTN_C
+
+}  // namespace
+
+void buttonsBegin() {
+    pinMode(KEY_BTN_PIN, INPUT_PULLUP);
+    pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
+    Serial.println("keys: KEY(GPIO18) + BOOT(GPIO0) ready (RLCD-4.2, 无触摸)");
+}
+
+bool buttonsAreTouch() { return false; }
+
+void buttonsUpdate() {
+    const uint32_t now = millis();
+    s_key.update(now, digitalRead(KEY_BTN_PIN) == LOW);
+    s_boot.update(now, digitalRead(BOOT_BTN_PIN) == LOW);
+}
+
+bool btnPressedFor(uint8_t index, uint32_t ms) {
+    if (index == BTN_A) return s_key.pressedFor(millis(), ms);
+    if (index == BTN_C) return s_boot.pressedFor(millis(), ms);
+    return false;
+}
+
+bool btnWasReleased(uint8_t index) {
+    if (index == BTN_A) return s_key.takeRelease();
+    if (index == BTN_C) return s_boot.takeRelease();
+    return false;
+}
+
 #else  // ---- AMOLED-2.16 / LCD-1.85C ----
 
 #if !defined(BOARD_LCD185C)

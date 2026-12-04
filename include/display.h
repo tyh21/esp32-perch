@@ -36,6 +36,13 @@ Arduino_G& displaySurface();
 // panel (there is nothing to read back from an SPI display).
 uint16_t* displayFrameBuffer();
 
+#if defined(BOARD_RLCD42)
+// Panel-side counters (ST7305): pushed frames, last frame time, last pack time.
+uint32_t displayPanelFrames();
+uint32_t displayPanelLastFrameMs();
+uint32_t displayPanelLastPackMs();
+#endif
+
 constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return ((uint16_t)(r & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (b >> 3);
 }

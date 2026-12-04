@@ -116,6 +116,38 @@ static int SCR_H = board::LCD_HEIGHT;
 #define BAND_Y (VOL_Y + VOL_H + 2)
 #define BAND_H (BAR_Y - 8 - BAND_Y)
 #define NAME_MAX_W 240
+#elif defined(BOARD_RLCD42)
+// 400x300 横向（ST7305 单色全反射屏，1 bpp，没有背光）：
+//   header 0..76    : 左边鸟名（size 3），右边音量百分比（size 2）；
+//                     第二行左边槽位/状态，右边声音数/DSP（size 1）
+//   volume 76..82   : 整条音量条
+//   galaxy 86..224  : 银河带 388 x 138
+//   bottom 232..300 : 三格卡片条（上一只 / 无触摸 / 下一只），68 px
+//
+// 行框高度：size1≈17 px，size2≈30 px，size3≈49 px。
+// 头部预算：size3 的名字在 y=2 覆盖 2..51，size1 的信息行在 y=54 覆盖 54..71，
+// 都在 76 px 之内（chineseTextDrawBuffer 会把超出行框的笔画整段丢掉）。
+#define HEAD_H 76
+#define NAME_Y 2
+#define SUB_Y 54
+#define SUB_SIZE 1
+#define VOL_Y 76
+#define VOL_H 6
+#define VOL_X 0
+#define VOL_W 400
+#define BAR_Y 232
+#define BAR_H 68
+#define BAR_TOP_Y 10
+#define BAR_SUB_Y 42
+#define BAR_SUB_SIZE 1
+#define BAND_X 6
+#define BAND_W 388
+#define BAR_X 0
+#define BAR_W 400
+#define HMARGIN 6
+#define BAND_Y (VOL_Y + VOL_H + 4)
+#define BAND_H (BAR_Y - 8 - BAND_Y)
+#define NAME_MAX_W 230
 #else
 // 480x480
 #define HEAD_H 112
@@ -155,6 +187,18 @@ static uint16_t* s_bottomPixels = nullptr;
 #define F_LO 250.0f
 #define F_SPAN 40.0f
 
+#if defined(BOARD_RLCD42)
+// 1 bpp 单色屏只有黑/白两档：中间灰会被有序抖动打散成点阵，看着像坏屏。
+// 所以这块板上所有界面元素只用纯黑或纯白——文字、分隔线、强调色全是实心色块。
+// 背景与文字必然一黑一白，所以不管面板极性是"1=白"还是"1=黑"，都可读。
+static const uint16_t C_BG = 0x0000;
+static const uint16_t C_HEAD = 0x0000;   // 头部不铺色块，靠分隔线分区
+static const uint16_t C_RULE = 0xFFFF;
+static const uint16_t C_DIM = 0xFFFF;
+static const uint16_t C_TEXT = 0xFFFF;
+static const uint16_t C_ACCENT = 0xFFFF;
+static const uint16_t C_GRID = 0xFFFF;
+#else
 static const uint16_t C_BG = 0x0000;
 static const uint16_t C_HEAD = 0x18E3;
 static const uint16_t C_RULE = 0x39C7;
@@ -162,6 +206,7 @@ static const uint16_t C_DIM = 0xFFFF;
 static const uint16_t C_TEXT = 0xFFFF;
 static const uint16_t C_ACCENT = 0xFD20;
 static const uint16_t C_GRID = 0x1082;
+#endif
 
 #if !LYREBIRD_UI_GALAXY
 static int s_sweepX = 0;
@@ -278,11 +323,12 @@ static void drawReadouts(bool force = false, bool flush = true) {
     const float load = audioGetLoad();
     int pct = (int)(load * 100.0f + 0.5f);
     if (pct > 999) pct = 999;
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
     // Portrait header is only 78 px tall and shares its single info line with
     // the slot/state text on the left, so the readout is the compact size-1
     // form (12 px per glyph) and is cleared by its own measured rectangle
     // rather than by a fixed-width %17s field.
+    // The RLCD-4.2 header is 76 px tall for the same reason.
     const uint8_t readSize = 1;
 #else
     const uint8_t readSize = 2;
@@ -518,7 +564,12 @@ static void drawBottomStrip() {
     uiDrawText((SCR_W - mw) / 2, MODE_Y, 2, C_TEXT, C_BG, "模式");
     return;
 #else
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_RLCD42)
+    // 本板没有触摸，只有 KEY(GPIO18) 和 BOOT(GPIO0) 两个物理键，
+    // 所以卡片条按实际可用的键来写。
+    static const char* top[3] = {"< 上一只", "无触摸", "下一只 >"};
+    static const char* sub[3] = {"KEY·长按减音", "串口设模式", "BOOT·长按增音"};
+#elif defined(BOARD_LCD35B)
     // Gestures are the primary input here, so the bottom bar advertises them
     // instead of the legacy press-and-hold hints.
     static const char* top[3] = {"< 上一只", "静音", "下一只 >"};

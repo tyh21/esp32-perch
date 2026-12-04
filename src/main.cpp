@@ -191,6 +191,8 @@ void setup() {
     Serial.println("Lyrebird starting on Waveshare ESP32-S3-Touch-LCD-3.5B");
 #elif defined(BOARD_LCD185C)
     Serial.println("Lyrebird starting on Waveshare ESP32-S3-Touch-LCD-1.85C");
+#elif defined(BOARD_RLCD42)
+    Serial.println("Lyrebird starting on Waveshare ESP32-S3-RLCD-4.2");
 #else
     Serial.println("Lyrebird starting on Waveshare ESP32-S3-Touch-AMOLED-2.16");
 #endif
@@ -202,6 +204,10 @@ void setup() {
 #if defined(BOARD_LCD35B)
     if (!boardPowerBegin()) Serial.println("power: AXP2101 not found; shutdown disabled");
     if (!boardDisplayBegin()) Serial.println("display: AXS15231B init failed");
+#elif defined(BOARD_RLCD42)
+    // RLCD-4.2 没有 PMIC，电池是分立电路管的，所以上电顺序只有屏 + 音频。
+    // Wire(13/14) 由 boardDisplayBegin() 打开，正是 ES8311 编解码器所在的那条 I2C。
+    if (!boardDisplayBegin()) Serial.println("display: ST7305 init failed");
 #else
     if (!boardDisplayBegin()) Serial.println("display: CO5300 init failed");
     if (!boardPowerBegin()) Serial.println("power: AXP2101 not found; shutdown disabled");
@@ -250,9 +256,11 @@ void setup() {
     scheduleBegin();
     printSchedule();
     s_schedPlaying = true;  // we boot playing; the first check parks us if we must
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
     audioSetVolume(0.35f);   // comfortable starting level for the ES8311 speaker
+#if defined(BOARD_LCD35B)
     s_baseVolume = audioGetVolume();
+#endif
 #endif
     audioSetRunning(true);
 
@@ -632,6 +640,23 @@ static void pollSerialConsole() {
 }
 
 void loop() {
+#if defined(BOARD_RLCD42)
+    // Heartbeat for the mono panel: also reports how fast the 1 bpp frame
+    // actually reaches the ST7305 (pack time + SPI transfer).
+    static uint32_t s_lastHb = 0;
+    if (millis() - s_lastHb >= 5000) {
+        s_lastHb = millis();
+        Serial.printf("hb: font=%d vol=%d%% slot=%d chorus=%d dark=%d heap=%u psram=%u "
+                      "frames=%lu frame=%lums pack=%lums\n",
+                      chineseTextReady() ? 1 : 0,
+                      (int)(audioGetVolume() * 100.0f + 0.5f),
+                      chorusSlot() + 1, chorusEnabled() ? 1 : 0, dark ? 1 : 0,
+                      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram(),
+                      (unsigned long)displayPanelFrames(),
+                      (unsigned long)displayPanelLastFrameMs(),
+                      (unsigned long)displayPanelLastPackMs());
+    }
+#endif
 #if defined(BOARD_LCD185C)
     static uint32_t s_lastHb = 0;
     if (millis() - s_lastHb >= 5000) {

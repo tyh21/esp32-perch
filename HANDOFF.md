@@ -1,14 +1,15 @@
 # HANDOFF — Lyrebird for Waveshare ESP32-S3 boards
 
-Current state only. This edition supports three Waveshare ESP32-S3 boards through
-PlatformIO envs (`waveshare-amoled-2-16`, `waveshare-lcd-1-85c`, `waveshare-lcd-3-5b`)
+Current state only. This edition supports four Waveshare ESP32-S3 boards through
+PlatformIO envs (`waveshare-amoled-2-16`, `waveshare-lcd-1-85c`, `waveshare-lcd-3-5b`,
+`waveshare-rlcd-4-2`)
 and still drops Fire/CoreS3, M5Unified and their media/flasher variants.
 
 ## Multi-board layout
 
 Board differences live in a single compile-time branch of `include/board_config.h`
-(`BOARD_LCD35B`, `BOARD_LCD185C`, default AMOLED). Everything else keys off the
-globals it exports: `board::LCD_*`, `board::TP_*`, `board::SD_*`,
+(`BOARD_LCD35B`, `BOARD_LCD185C`, `BOARD_RLCD42`, default AMOLED). Everything else
+keys off the globals it exports: `board::LCD_*`, `board::TP_*`, `board::SD_*`,
 `LYREBIRD_HAS_SDMMC` and `LYREBIRD_PA_CTRL_PIN`.
 
 | env | panel | touch | storage | notes |
@@ -16,6 +17,7 @@ globals it exports: `board::LCD_*`, `board::TP_*`, `board::SD_*`,
 | `waveshare-amoled-2-16` | CO5300 480×480, SPI3 | CST9220 | TF on SPI2, `SdFat` + USB font push | baseline |
 | `waveshare-lcd-1-85c` | ST77916 360×360, SPI2 | CST816 on `0x15` | SDMMC 1-bit | TCA9554 EXIO1/EXIO2 resets |
 | `waveshare-lcd-3-5b` | AXS15231B 480×320, SPI2, LEDC backlight | AXS15231B on `0x3B`, two contacts | SDMMC 1-bit | gesture-only input |
+| `waveshare-rlcd-4-2` | ST7305 400×300 mono, SPI, no backlight | none | none | KEY/BOOT keys only |
 
 ### LCD-3.5B specifics
 
@@ -150,6 +152,87 @@ microseconds to milliseconds; the engine lives in `namespace gesture` and is dri
 
 The legacy three-zone API still exists on this board but always returns "not pressed".
 
+### RLCD-4.2 specifics
+
+The 4.2" board is the odd one out: its panel is a **full-reflective monochrome LCD**
+(Sitronix ST7305, 300×400 native, driven 400×300 landscape). It has **no backlight**
+(the image is formed from ambient light), only **1 bpp** black/white, and no touch.
+Its GRAM is not a normal RGB565 panel: columns are addressed in 12-pixel units and rows
+in 2-row units, and the byte layout packs **2 columns × 4 rows into one byte**.
+
+- **Protocol source of truth**: the vendor firmware
+  (`ESP32-S3-RLCD-4.2-Demo/10_FactoryProgram/components/port_bsp/display_bsp.cpp`,
+  plus the matching BSP project). `src/st7305_panel.cpp` copies that init table, the
+  reset timing (50 ms high → 20 ms low → 50 ms high) and the full-frame write
+  (CASET `0x12/0x2A`, RASET `0x00/0xC7`, then `0x2C` + 15000 bytes).
+  The init table used is the **BSP** variant (`C1=0x69`, `C4=0x4B`, `D8=0x80 0xE9`,
+  `B2=0x02`), which is the one the vendor ships in the weather-clock firmware; the
+  older `10_FactoryProgram` demo has slightly different values.
+  `solar_os/src/drivers/rlcd_st7305.c` independently agrees with that table and
+  confirms the addressing (12-pixel column units, `address_start = 0x12`).
+- **Pixel packing** (landscape 400×300), copied from the vendor's
+  `DisplayPort::InitLandscapeLUT`: byte index = `(x >> 1) * 75 + ((H-1-y) >> 2)`,
+  bit = `7 - ((((H-1-y) & 3) << 1) | (x & 1))`. The same layout falls out of
+  `solar_os`'s GRAM packing, so the two implementations agree bit for bit.
+- **Rendering path**: the UI is composed in a full-screen 400×300 RGB565 PSRAM canvas
+  (`PsramCanvas`), and `displayFlush()` pushes it as one `draw16bitRGBBitmap()`.
+  The panel class converts that frame to 1 bpp with an **8×8 Bayer ordered dither**
+  on luminance, packs it and sends it in one SPI burst at 5 MHz (~24 ms/frame).
+  Ordered dithering (not Floyd–Steinberg) keeps solid UI text crisp instead of
+  smearing grey halos along the strokes.
+- **Polarity**: bit 1 = white, bit 0 = black, matching the vendor's
+  `RLCD_ColorClear(ColorWhite)` (`memset(0xFF)`). `LYREBIRD_RLCD42_INVERT=1` flips it
+  if a panel ever shows the inverse.
+- **No backlight**: `displaySetBrightness()` is a no-op on this board.
+- **CRITICAL: drive CS yourself, do not trust `SPI.begin(sck, miso, mosi, cs)`.**
+  In Arduino-ESP32 3.x `SPIClass::begin()` only *stores* the `ss` argument; the
+  GPIO is attached to the peripheral's hardware SS signal **only** if you call
+  `SPI.setHwCs(true)` explicitly. Skip that and CS stays high forever, so the
+  panel receives nothing at all — the symptom is a completely inert screen
+  (no image, no reaction to any command) while the firmware happily reports
+  frames being pushed. This cost one full round-trip of blind debugging on
+  hardware; `src/st7305_panel.cpp` now drives CS as a plain GPIO
+  (`digitalWrite(LCD_CS, LOW/HIGH)`) around every transaction.
+- **The 8-bit luminance must actually span 0..255.** The first version of
+  `luma565()` scaled the 5/6/5 channels by the 8-bit weights but still shifted
+  right by 7, so the brightest pixel scored 49 instead of 255. Every pixel then
+  fell below the Bayer threshold except a fraction of the matrix, and the whole
+  picture came out as a sparse dot matrix — it read like a broken panel, not a
+  bug in the dither. The weights are now `r*79 + g*76 + b*30 >> 5`
+  (white = 255, checked).
+- **Do not invert the mono frame.** `LYREBIRD_RLCD42_INVERT=1` flips the image
+  (light background, dark text), but it also flips the *dim* pixels: the
+  galaxy's faint stars become light-on-light and the whole starfield vanishes.
+  Default is 0 — dark background, bright text and bright stars, which is what
+  the galaxy visualisation is designed for.
+- **1 bpp palette**: the UI must not use mid-tones. On this panel the colours
+  are quantised to black/white by an 8x8 Bayer dither, so the old header grey
+  (`0x18E3`) turned into a sparse dot pattern that read as a broken screen.
+  `ui.cpp` now uses a dedicated pure black/white palette for `BOARD_RLCD42`
+  (background and text are always opposite, so the result is readable no
+  matter which polarity the panel uses).
+- **Boot self-test**: `-DLYREBIRD_RLCD42_SELFTEST=1` pushes 全白 / 全黑 /
+  棋盘 / 竖条纹 for the first 12 s. That is the fastest way to tell "the panel
+  is not driven at all" from "the picture is wrong". Off by default.
+- **SD card**: the on-board microSD is wired to SDMMC (CLK 38 / CMD 21 / D0 39,
+  taken from the vendor firmware's `mount_sd_card()`). It mounts only when a
+  FAT32 card is actually seated — with no card the mount fails with
+  `sdmmc_card_init failed (0x107)` and the firmware retries every 3 s.
+- **Chinese font**: it is *not* in the firmware. `NotoSansSC.ttf` is 17.7 MB and
+  the app partition is 3 MB, so it cannot be flashed as-is. Two ways forward:
+  copy `assets/fonts/NotoSansSC.ttf` to the microSD card root (the firmware
+  looks for `/sdcard/NotoSansSC.ttf` at boot — this is what the 3.5B and 1.85C
+  already do), or pre-render a subset of the ~150 glyphs the UI uses into a
+  flash-resident bitmap cache (3 sizes x ~150 glyphs ≈ 50-80 KB), which would
+  need a new offline generator next to `tools/generate_assets.py`.
+  Until then the UI falls back to its ASCII labels (`font=0` in the heartbeat).
+- **Input**: no touch controller. The board's KEY (GPIO18) and BOOT (GPIO0) keys are
+  mapped to the legacy zones — KEY → BTN_A (short: previous bird, hold: volume down),
+  BOOT → BTN_C (short: next bird, hold: volume up). BTN_B (mode / pause) has no
+  physical key on this board and is currently unreachable except over serial.
+- **Layout**: header 0–76, volume bar 76–82, galaxy band 86–224 (388×138),
+  three-card bar 232–300.
+
 ## Frozen sources
 
 - Lyrebird: `9e213a6a8a26f7b67444b732f2d28b52a0f24a46`.
@@ -202,16 +285,36 @@ script prefers it automatically.
 
 ### Multi-board build results
 
-All three envs compile clean on the Windows build host (PlatformIO in
+All three original envs compile clean on the Windows build host (PlatformIO in
 `C:\Users\tyh21\.platformio\penv`, logs `build_35b.log`, `build_185c.log`,
 `build_amoled.log`). No warnings or errors remain after moving the `<SdFat.h>` include in
 `font_receiver.cpp` into its non-SDMMC branch.
+
+The fourth env, `waveshare-rlcd-4-2`, was added and compiles clean on **both** hosts:
+`pio run -e waveshare-rlcd-4-2` succeeds on macOS (PlatformIO 6.1.19, pioarduino
+55.03.311, log `build_rlcd42.log`) and on the Windows build host (log
+`build_rlcd42_win.log`). The final numbers are RAM 221600 / 327680 (67.6%) and flash
+2574003 / 16777216 (15.3%). The merged image is also kept as `perch-rlcd42.bin`.
+
+Flashing on Windows is more reliable through esptool directly than through the
+PlatformIO upload target (which hung once on the COM port):
+
+```bat
+cd /d D:\esp32-perch\.pio\build\waveshare-rlcd-4-2
+set PYTHONIOENCODING=utf-8
+C:\Users\tyh21\.platformio\penv\Scripts\esptool.exe --port COM12 --baud 921600 ^
+  write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0x10000 firmware.bin
+```
+
+`PYTHONIOENCODING=utf-8` is required: the default GBK code page makes esptool's
+progress bar die with `UnicodeEncodeError` half way through the write.
 
 | env | RAM | flash |
 | --- | --- | --- |
 | `waveshare-lcd-3-5b` | 187180 / 327680 (57.1%) | 2006459 / 16777216 (12.0%) |
 | `waveshare-lcd-1-85c` | 136920 / 327680 (41.8%) | 1966312 / 16777216 (11.7%) |
 | `waveshare-amoled-2-16` | 244912 / 327680 (74.7%) | 1943852 / 16777216 (11.6%) |
+| `waveshare-rlcd-4-2` | 221592 / 327680 (67.6%) | 2574003 / 16777216 (15.3%) |
 
 The LCD-3.5B env **has** been flashed and visually confirmed. Confirmed on hardware:
 

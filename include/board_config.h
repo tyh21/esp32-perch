@@ -6,6 +6,7 @@
 //   default          : Waveshare ESP32-S3-Touch-AMOLED-2.16 (CO5300 480x480, CST9220, AXP2101, SPI-SD)
 //   BOARD_LCD185C    : Waveshare ESP32-S3-Touch-LCD-1.85C  (ST77916 360x360, CST816, no PMIC, SDMMC)
 //   BOARD_LCD35B     : Waveshare ESP32-S3-Touch-LCD-3.5B   (AXS15231B 480x320, AXS15231B touch, AXP2101, SDMMC)
+//   BOARD_RLCD42     : Waveshare ESP32-S3-RLCD-4.2         (ST7305 400x300 mono 1bpp, no touch, no PMIC)
 
 namespace board {
 
@@ -112,6 +113,64 @@ constexpr int16_t TOUCH_MODE_Y = 284;
 constexpr int16_t TOUCH_SPLIT_X = 180;
 constexpr bool BOARD_HAS_SDMMC = true;
 
+#elif defined(BOARD_RLCD42)
+
+// ---- Waveshare ESP32-S3-RLCD-4.2 ----
+// 4.2" 全反射式 LCD（RLCD），驱动 IC Sitronix ST7305，300x400 原生分辨率，
+// 本工程按横向 400x300 使用。屏幕只有黑白两级（1 bpp）且没有背光，靠环境光
+// 成像，所以画面必须先抖动成灰阶再压成 1 bit。
+//
+// 引脚来自厂商 10_FactoryProgram 的 user_config.h（SPI 面板，不是 QSPI）：
+//   RLCD_SCK 11 / MOSI 12 / DC 5 / CS 40 / RST 41，TE 6（未用）
+//
+// 音频来自厂商 codec_board/board_cfg.txt 的 S3_RLCD_4_2 条目：
+//   I2C SDA 13 / SCL 14；I2S MCLK 16 / BCLK 9 / LRCK 45 / DOUT 8；
+//   ES8311 播放、ES7210 录音，功放使能 46。
+constexpr int8_t LCD_SCLK = 11;
+constexpr int8_t LCD_MOSI = 12;
+constexpr int8_t LCD_DC = 5;
+constexpr int8_t LCD_CS = 40;
+constexpr int8_t LCD_RESET = 41;
+constexpr int16_t LCD_WIDTH = 400;   // 横向：宽 = 面板的 300 高
+constexpr int16_t LCD_HEIGHT = 300;
+constexpr int8_t LCD_BL = -1;        // 全反射屏，没有背光
+
+// 本板是 SPI 屏，QSPI 脚位留空以统一编译。
+constexpr int8_t LCD_SDIO0 = -1;
+constexpr int8_t LCD_SDIO1 = -1;
+constexpr int8_t LCD_SDIO2 = -1;
+constexpr int8_t LCD_SDIO3 = -1;
+
+constexpr int8_t IIC_SDA = 13;
+constexpr int8_t IIC_SCL = 14;
+constexpr int8_t TP_INT = -1;        // 本版无触摸（触摸版另有 CST836U）
+constexpr int8_t TP_RST = -1;
+
+constexpr int8_t I2S_MCLK = 16;
+constexpr int8_t I2S_BCLK = 9;
+constexpr int8_t I2S_LRCK = 45;
+constexpr int8_t I2S_DOUT = 8;
+constexpr int8_t I2S_DIN = -1;       // 麦克风是 ES7210，合成器只放不收
+constexpr int8_t PA_CTRL = 46;       // 功放使能（高有效）
+
+// 板载 Micro SD 走 SDMMC（1-bit），引脚取自厂商固件
+// (ESP32-S3-RLCD-4.2/main/music/music_player.cpp 的 mount_sd_card)：
+//   CLK 38 / CMD 21 / D0 39。
+// 卡里放 NotoSansSC.ttf 就能开机自动加载中文字体（和 3.5B / 1.85C 一样）。
+constexpr int8_t SD_CLK = 38;
+constexpr int8_t SD_CMD = 21;
+constexpr int8_t SD_D0 = 39;
+constexpr int8_t SD_SCK = -1;
+constexpr int8_t SD_MISO = -1;
+constexpr int8_t SD_MOSI = -1;
+constexpr int8_t SD_CS = -1;
+constexpr bool BOARD_HAS_SDMMC = true;
+
+// 无触摸：触摸热区没有意义，置 0 让上层判断"本板无触摸"。
+constexpr int16_t TOUCH_HIT_Y = 0;
+constexpr int16_t TOUCH_MODE_Y = 0;
+constexpr int16_t TOUCH_SPLIT_X = 0;
+
 #else
 
 // ---- ESP32-S3-Touch-AMOLED-2.16 (original) ----
@@ -156,7 +215,7 @@ constexpr bool BOARD_HAS_SDMMC = false;
 }  // namespace board
 
 // 编译期可判定的板级能力（#if 需要全局作用域常量）
-#if defined(BOARD_LCD35B) || defined(BOARD_LCD185C)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD185C) || defined(BOARD_RLCD42)
 #define LYREBIRD_HAS_SDMMC 1
 #else
 #define LYREBIRD_HAS_SDMMC 0
