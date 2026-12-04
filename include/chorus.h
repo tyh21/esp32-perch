@@ -41,6 +41,14 @@ bool chorusEnabled();
 // Number of individuals currently in the roster, for the display.
 int chorusRosterSize();
 
+// Wrap-up, for the slot dwell timer in main.cpp. While wrapping up the
+// scheduler stops starting new songs, so the round already in flight (a duet's
+// answer, a solo bird's phrase) can finish instead of being cut off mid-note.
+// chorusIdle() then reports when nothing is left sounding, which is the moment
+// the caller should switch slots.
+void chorusWrapUp(bool on);
+bool chorusIdle();
+
 // Which species the roster bird carrying this tag belongs to, or -1 if the tag
 // is not in the roster. For the display: the sweep colours a voice by its tag,
 // and the galaxy band has to find that voice's island as well.

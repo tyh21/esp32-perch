@@ -227,6 +227,7 @@ static const char* fallbackText(const char* text) {
         {"已暂停", "paused"},
         {"合唱", "chorus"},
         {"独奏", "solo"},
+        {"长按屏幕 = 定时设置", "hold = schedule"},
     };
     for (const auto& entry : entries) {
         if (strcmp(text, entry.chinese) == 0) return entry.english;
@@ -531,6 +532,14 @@ static void drawBottomStrip() {
 #endif
 
     const int zw = BAR_W / 3;
+#if defined(BOARD_LCD35B)
+    // The three cards give up the bottom 24 px so the schedule editor has a
+    // visible door: a long press is otherwise undiscoverable.
+    const int cardH = BAR_H - 24;
+    static const char* scheduleHint = "长按屏幕 = 定时设置";
+#else
+    const int cardH = BAR_H;
+#endif
 
     if (chineseTextReady() && s_bottomPixels) {
         for (int i = 0; i < SCR_W * BAR_H; i++) s_bottomPixels[i] = C_BG;
@@ -539,9 +548,9 @@ static void drawBottomStrip() {
             const int w = (i == 2) ? (BAR_X + BAR_W - x) : zw;
             for (int border = 0; border < 2; border++) {
                 fillBottomRect(x + 4, border, w - 8, 1, C_RULE);
-                fillBottomRect(x + 4, BAR_H - 1 - border, w - 8, 1, C_RULE);
-                fillBottomRect(x + 4 + border, 0, 1, BAR_H, C_RULE);
-                fillBottomRect(x + w - 5 - border, 0, 1, BAR_H, C_RULE);
+                fillBottomRect(x + 4, cardH - 1 - border, w - 8, 1, C_RULE);
+                fillBottomRect(x + 4 + border, 0, 1, cardH, C_RULE);
+                fillBottomRect(x + w - 5 - border, 0, 1, cardH, C_RULE);
             }
             chineseTextDrawBuffer(s_bottomPixels, SCR_W, BAR_H,
                                   x + (w - uiTextWidth(top[i], 2)) / 2, BAR_TOP_Y,
@@ -550,6 +559,11 @@ static void drawBottomStrip() {
                                   x + (w - uiTextWidth(sub[i], BAR_SUB_SIZE)) / 2, BAR_SUB_Y,
                                   BAR_SUB_SIZE, C_DIM, C_BG, sub[i]);
         }
+#if defined(BOARD_LCD35B)
+        chineseTextDrawBuffer(s_bottomPixels, SCR_W, BAR_H,
+                              (SCR_W - uiTextWidth(scheduleHint, 1)) / 2, cardH + 3, 1,
+                              C_DIM, C_BG, scheduleHint);
+#endif
         displayGfx().draw16bitRGBBitmap(0, BAR_Y, s_bottomPixels, SCR_W, BAR_H);
         return;
     }
@@ -559,14 +573,18 @@ static void drawBottomStrip() {
         int x = BAR_X + i * zw;
         int w = (i == 2) ? (BAR_X + BAR_W - x) : zw;
         displayGfx().fillRect(x + 4, BAR_Y, w - 8, 2, C_RULE);
-        displayGfx().fillRect(x + 4, BAR_Y + BAR_H - 2, w - 8, 2, C_RULE);
-        displayGfx().fillRect(x + 4, BAR_Y, 2, BAR_H, C_RULE);
-        displayGfx().fillRect(x + w - 6, BAR_Y, 2, BAR_H, C_RULE);
+        displayGfx().fillRect(x + 4, BAR_Y + cardH - 2, w - 8, 2, C_RULE);
+        displayGfx().fillRect(x + 4, BAR_Y, 2, cardH, C_RULE);
+        displayGfx().fillRect(x + w - 6, BAR_Y, 2, cardH, C_RULE);
         uiDrawText(x + (w - uiTextWidth(top[i], 2)) / 2, BAR_Y + BAR_TOP_Y, 2, C_TEXT, C_BG,
                    top[i]);
         uiDrawText(x + (w - uiTextWidth(sub[i], BAR_SUB_SIZE)) / 2, BAR_Y + BAR_SUB_Y,
                    BAR_SUB_SIZE, C_DIM, C_BG, sub[i]);
     }
+#if defined(BOARD_LCD35B)
+    uiDrawText((SCR_W - uiTextWidth(scheduleHint, 1)) / 2, BAR_Y + cardH + 3, 1, C_DIM, C_BG,
+               scheduleHint);
+#endif
 #endif
 }
 

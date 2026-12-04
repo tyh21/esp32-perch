@@ -31,6 +31,11 @@ void displayFlush();
 // displayFlush() pushes; on the other boards it is the panel itself.
 Arduino_G& displaySurface();
 
+// The composed frame, for the `shot` serial command: LCD_WIDTH * LCD_HEIGHT
+// RGB565 pixels in panel order. nullptr on boards that draw straight to the
+// panel (there is nothing to read back from an SPI display).
+uint16_t* displayFrameBuffer();
+
 constexpr uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b) {
     return ((uint16_t)(r & 0xF8) << 8) | ((uint16_t)(g & 0xFC) << 3) | (b >> 3);
 }

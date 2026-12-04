@@ -397,6 +397,16 @@ Arduino_G& displaySurface() {
 #endif
 }
 
+// Only the canvas keeps a readable copy of the frame; the other boards write
+// through to an SPI panel, so there is nothing to hand back.
+uint16_t* displayFrameBuffer() {
+#if defined(BOARD_LCD35B)
+    return s_canvas ? s_canvas->getFramebuffer() : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 void displaySetBrightness(uint8_t value) {
 #if defined(BOARD_LCD35B)
     if (!s_blAttached) return;

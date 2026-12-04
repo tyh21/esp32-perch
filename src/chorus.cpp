@@ -71,6 +71,7 @@ static SongPlayer s_players[SONG_PLAYERS];
 static uint32_t s_ambientUntil = 0;   // Poisson clock, millis
 static uint32_t s_soloGapUntil = 0;   // solo mode: pause between songs
 static bool s_soloWasBusy = false;
+static bool s_wrapUp = false;         // dwell timer: stop scheduling, let the round end
 
 static float frand() {  // uniform [0, 1)
     return (float)(esp_random() & 0xFFFFFF) / 16777216.0f;
@@ -277,7 +278,10 @@ void chorusInit() {
 void chorusTick() {
     if (!s_enabled) return;
     bool all = s_slot == 0;
-    if (all || s_mode != MODE_SOLO) {
+    if (s_wrapUp) {
+        // The dwell timer is waiting for this round to end: schedule nothing
+        // new, just keep advancing the syllables already in flight.
+    } else if (all || s_mode != MODE_SOLO) {
         float rate = all ? SONGS_PER_MINUTE_ALL
                          : (s_mode == MODE_MIX ? 18.0f : SONGS_PER_MINUTE);
         uint32_t horizon = millis() + 500;
@@ -313,6 +317,7 @@ static void restart() {
     syrinxPanic();
     for (auto& p : s_players) p.active = false;
     s_soloWasBusy = false;
+    s_wrapUp = false;  // a switch settles the round it was waiting for
     s_ambientUntil = millis() + 300;
     s_soloGapUntil = millis() + 300;
 }
@@ -355,6 +360,15 @@ void chorusSetEnabled(bool on) {
 bool chorusEnabled() { return s_enabled; }
 
 int chorusRosterSize() { return s_rosterN; }
+
+void chorusWrapUp(bool on) { s_wrapUp = on; }
+
+bool chorusIdle() {
+    for (auto& p : s_players) {
+        if (p.active) return false;
+    }
+    return syrinxActiveVoices() == 0;
+}
 
 int chorusSpeciesForTag(uint8_t tag) {
     return tag < s_rosterN ? (int)s_roster[tag].species : -1;

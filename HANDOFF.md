@@ -276,6 +276,127 @@ firmware silences audio, sleeps the AMOLED and calls `shutdown()`.
 - If `shutdown()` returns, the firmware stays dark and paused. The first touch only wakes the
   panel. There is deliberately no deep-sleep/reboot path.
 
+## Slot dwell (auto-advance)
+
+`src/main.cpp` holds every slot for at least `SLOT_DWELL_MS` (60 s), then moves to
+`chorusSetSlot(slot + 1)`, wrapping from the last species back to the all-birds
+slot. The minute is a lower bound, not a hard cut: once it expires the firmware
+calls `chorusWrapUp(true)`, which makes `chorusTick()` stop starting new songs
+(both the Poisson chorus and the solo chain) while `pumpPlayers()` keeps advancing
+the syllables already in flight. When `chorusIdle()` reports no active player and
+no active voice, the slot switches — so the switch lands on silence instead of
+chopping a note. A 10 s cap on the wait only exists as a safety net.
+
+The clock is measured from the last observed slot change, not from boot, so a
+touch-zone tap or a two-finger swipe gets its full minute; while paused the timer
+is pinned to `millis()` and therefore restarts on resume. The switch reuses the
+existing dirty flag path (`fullDirty` → `uiFullRedraw()`), so the star map restarts
+with the new bird. The check sits after the per-board input block so a manual
+switch made in the same iteration wins, and `restart()` inside the chorus clears
+any pending wrap-up.
+
+### Play counter (NVS)
+
+The slot is the play counter the UI shows as `N/2424`, and it is persisted with
+Arduino `Preferences` in NVS under namespace `lyrebird`, key `slot` (uint16,
+`0xFFFF` = never saved). `saveSlot()` is called once per loop right after the
+dwell logic and dedupes on the last value, so a write happens only when the slot
+actually changes — once a minute on auto-advance, plus one per manual tap. That
+is well inside NVS wear limits, and the write lands on a switch, i.e. while the
+chorus is silent, so the flash stall cannot click inside a note.
+
+`setup()` restores it after `chorusInit()` via `chorusSetSlot(saved)`, so a cold
+boot (including the pause-timeout shutdown path) resumes the tour. A fresh or
+wiped NVS stores nothing, so the device still boots into the all-birds slot. The
+stored index is taken modulo `chorusSlotCount()`, so a shorter corpus in a later
+build cannot point past the end. The flash write touches only the `nvs` data
+partition, so a normal `pio run -t upload` (app at 0x10000) keeps the position.
+
+## Timed playback, RTC and SNTP
+
+Three modules, all board-agnostic except the RTC:
+
+- `rtc_clock.cpp` — PCF85063ATL at I2C 0x51 (the 3.5B's only RTC; the other two
+  boards compile stubs). Registers 0x04..0x0A, BCD, local time, no century bit,
+  so the year is pinned to 2000..2099. Bit 7 of the seconds register is the OS
+  flag and doubles as "this clock has never been set". The factory driver
+  (`D:\waveshare35b\01_fac\components\esp_bsp\bsp_pcf85063.c`) is the reference
+  for the register order; its `bsp_pcf85063_init()` also writes 2025-01-01 when
+  the year looks wrong, which is why the chip arrived already running.
+- `net_time.cpp` — Wi-Fi STA + `configTzTime("CST-8", ntp.aliyun.com,
+  cn.pool.ntp.org, ntp.tencent.com)`. The radio is only on long enough to write
+  the RTC: 15 s to associate, 20 s for SNTP, then `WiFi.mode(WIFI_OFF)`. That
+  keeps the audio path clean and the draw low. Credentials live in NVS
+  (`netcfg/ssid`, `netcfg/pass`) and are typed once over the serial console.
+- `schedule.cpp` — **two** daily windows (start HH:MM + duration each) in NVS
+  (`lyrebird/scOn|scStart|scDur` for window 1, `scS2|scD2` for window 2), with
+  wrap past midnight handled as one range per window. `durMin == 0` means that
+  window is off; that is how a one-window setup is expressed without a `count`
+  field that could disagree with the array. Window 1 kept the original keys, so a
+  device flashed over the single-window firmware keeps its 07:00 setting.
+
+Behaviour in `main.cpp`:
+
+- Boot: `netTimeBegin()` (installs the timezone) → `rtcBegin()` → `rtcEpoch()`
+  → `settimeofday()`, so `localtime()` is correct with no network at all.
+  Order matters: the epoch is built with CST-8 rules and the chip stores local
+  time, so the TZ must be installed first.
+- `scheduleTick()` every 5 s: inside either window → `schedPlay()`; outside both
+  → `schedStandby()`. With a schedule armed the pause timeout parks the device in
+  standby instead of calling AXP2101 shutdown — a powered-off device cannot wake
+  for its own window. Without a valid clock, the pause path still shuts down.
+- `schedStandby()` turns the backlight off but deliberately does **not** send the
+  panel display-off command: the AXS15231B touch controller starts reporting a
+  phantom contact a few seconds after display-off, which woke the device straight
+  back up (observed at 20:55:16, 4 s after a standby). A black frame at
+  brightness 0 is indistinguishable in the room and avoids the whole class of
+  problem.
+- `drawStandbyPage()` is split out of `schedStandby()` so a schedule edit made
+  while the device is *already* parked can repaint the frame without re-running
+  the 2.6 s hold or touching the backlight. `sched` over the console calls it.
+- A touch during standby is a manual override: play now, hold until the next
+  window boundary.
+
+## On-screen schedule editor (3.5B)
+
+`settings_page.cpp` — a modal 320x480 page, because a bedside device cannot be
+configured from a laptop.
+
+- Opened by `gesture::Action::Long` (single finger, 500 ms). `onGesture()` returns
+  immediately while `settingsActive()`, so two-finger swipes and double taps do
+  not fight the buttons.
+- Layout: five 72 px cards 78 px apart starting at y=56 (toggle, then start/duration
+  per window), with 62x48 `-`/`+` keys at x=182 and x=250. All coordinates are in
+  the page file; nothing else needs to know them.
+- Each painted change writes NVS through `scheduleSetWindow()` /
+  `scheduleSetEnabled()` — no save button. Hold a key 450 ms to repeat every 150 ms.
+- Steps are 5 min for a start time (wraps at midnight) and 15 min for a duration
+  (0..180, and 0 switches the window off).
+- **The page swallows the contact that opened it.** `s_swallow` waits for a frame
+  with zero contacts, otherwise the long press would open the page and immediately
+  "tap" whatever sits under the finger.
+- `main.cpp` short-circuits before the dwell timer and the pause timeout while the
+  page is open, and resets `slotSinceMs` + `chorusWrapUp(false)` when it closes, so
+  the bird on screen gets a fresh minute instead of switching immediately.
+- Label buffers are 24 bytes, not 16: "时段一 开始" is five 3-byte code points plus
+  the terminator, and a 16-byte `snprintf` cut the last glyph into a box. The frame
+  dump below is what caught it.
+
+Two serial commands exist for bench work and cost nothing at runtime:
+
+- `tap X Y` injects one press/release into the page (`settingsTick` is called
+  directly), so hit boxes can be exercised without a finger. It opens the page
+  first if needed.
+- `shot` streams the composed canvas as raw RGB565 LE (307200 bytes, ~30 s at
+  115200) for `displayFrameBuffer()`. There is no camera on the board and the
+  canvas already holds the frame; reconstruct with PIL to check layout. Useful
+  because the band is legitimately black whenever no voice is sounding.
+
+Hardware limits worth remembering: `RTC_INT` goes only to the 2x16 header, not to
+any ESP32 GPIO and not to AXP2101 PWRON, so "wakes from a real power-off" is not
+available without a wire. Deep sleep + RTC_INT on a free GPIO would cut standby
+current, but touch would no longer wake the device.
+
 ## Host preview and synth accuracy fixes
 
 `tools/preview_galaxy.py` now uses 454 × 232 and the same screen-space two-axis camera fit as
