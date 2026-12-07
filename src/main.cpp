@@ -1094,6 +1094,45 @@ void loop() {
     fullDirty = s_fullDirty;
     s_chromeDirty = false;
     s_fullDirty = false;
+#if defined(BOARD_LCD14H)
+    // The card bar doubles as a key surface: short press picks a bird, long
+    // press trims the volume. This is the fallback for a two-finger horizontal
+    // swipe, which is a thin target on this 240 px tall panel.
+    if (btnPressedFor(BTN_A, VOL_HOLD_MS)) {
+        volHoldA = true;
+        const uint32_t nowMs = millis();
+        if (nowMs - lastVolStepMs >= VOL_STEP_MS) {
+            audioSetVolume(audioGetVolume() - VOL_STEP);
+            s_volRampActive = false;   // the user is setting the level by hand
+            lastVolStepMs = nowMs;
+            chromeDirty = true;
+        }
+    }
+    if (btnWasReleased(BTN_A)) {
+        if (!volHoldA) {
+            chorusSetSlot(chorusSlot() - 1);
+            fullDirty = true;
+        }
+        volHoldA = false;
+    }
+    if (btnPressedFor(BTN_C, VOL_HOLD_MS)) {
+        volHoldC = true;
+        const uint32_t nowMs = millis();
+        if (nowMs - lastVolStepMs >= VOL_STEP_MS) {
+            audioSetVolume(audioGetVolume() + VOL_STEP);
+            s_volRampActive = false;
+            lastVolStepMs = nowMs;
+            chromeDirty = true;
+        }
+    }
+    if (btnWasReleased(BTN_C)) {
+        if (!volHoldC) {
+            chorusSetSlot(chorusSlot() + 1);
+            fullDirty = true;
+        }
+        volHoldC = false;
+    }
+#endif
 #else
     if (btnPressedFor(BTN_A, VOL_HOLD_MS)) {
         volHoldA = true;

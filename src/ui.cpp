@@ -629,8 +629,8 @@ static void drawBottomStrip() {
     // Gestures are the primary input here, so the bottom bar advertises them
     // instead of the legacy press-and-hold hints.
     static const char* top[3] = {"< 上一只", "静音", "下一只 >"};
-    static const char* sub[3] = {"双指竖滑", chorusEnabled() ? "双指双击" : "轻触唤醒",
-                                 "双指竖滑"};
+    static const char* sub[3] = {"长按减音", chorusEnabled() ? "双指双击" : "轻触唤醒",
+                                 "长按增音"};
 #else
     static const char* top[3] = {"< 上一只", "模式", "下一只 >"};
     static const char* sub[3] = {

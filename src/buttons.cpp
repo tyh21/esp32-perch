@@ -18,18 +18,57 @@ namespace {
 constexpr uint8_t TP_ADDR = board::TP_ADDR;
 constexpr int RAW_W = board::TP_RAW_W;   // native short side
 constexpr int RAW_H = board::TP_RAW_H;   // native long side
+constexpr uint32_t DEBOUNCE_MS = 30;
 
 bool s_ready = false;
 gesture::Point s_points[2];
 int s_pointCount = 0;
-// Raw (pre-map, pre-gesture) contacts from the last successful read, kept so
-// the serial `tp` probe can report what the controller actually sent.
+// Raw (pre-map, pre-gesture) contacts from the last successful read, kept so the
+// serial `tp` probe can report what the controller actually sent.
 int s_rawX[2] = {0, 0};
 int s_rawY[2] = {0, 0};
 int s_rawCount = 0;
 int s_lastRawX[2] = {0, 0};
 int s_lastRawY[2] = {0, 0};
 int s_lastRawCount = 0;
+
+#if defined(BOARD_LCD14H)
+// ---- bottom-bar keys (14H only) ----
+// A contact counted here only while it stays inside the card bar; the gesture
+// engine gets every contact regardless, so the bar and the swipes do not fight.
+struct BarKey {
+    bool raw = false;
+    bool down = false;
+    bool released = false;
+    uint32_t rawSince = 0;
+    uint32_t downSince = 0;
+
+    void update(uint32_t now, bool pressed) {
+        released = false;
+        if (pressed != raw) {
+            raw = pressed;
+            rawSince = now;
+        }
+        if (down != raw && now - rawSince >= DEBOUNCE_MS) {
+            down = raw;
+            if (down) downSince = now;
+            else released = true;
+        }
+    }
+
+    bool pressedFor(uint32_t now, uint32_t duration) const {
+        return down && now - downSince >= duration;
+    }
+
+    bool takeRelease() {
+        const bool value = released;
+        released = false;
+        return value;
+    }
+};
+
+BarKey s_barA, s_barC;
+#endif
 
 #if defined(BOARD_LCD35B)
 // AXS15231B: write an 11-byte command, read 14 bytes:
@@ -103,24 +142,21 @@ void buttonsUpdate() {
     uint8_t data[14] = {0};
     s_pointCount = 0;
     s_rawCount = 0;
-    if (readTouchRaw(data)) {
-        const uint8_t reported = touchCount(data);
-        if (touchValid(data) && reported >= 1 && reported <= 2) {
-            for (uint8_t i = 0; i < reported && i < 2; i++) {
-                // Shared frame layout: data[2+6i..5+6i] = point i XH/XL/YH/YL.
-                // (FT5x06 also carries the track id in data[2+6i]>>4, unused.)
-                const int rawX = ((data[2 + 6 * i] & 0x0F) << 8) | data[3 + 6 * i];
-                const int rawY = ((data[4 + 6 * i] & 0x0F) << 8) | data[5 + 6 * i];
-                if (rawX > RAW_W || rawY > RAW_H) continue;
-                if (s_rawCount < 2) {
-                    s_rawX[s_rawCount] = rawX;
-                    s_rawY[s_rawCount] = rawY;
-                    s_rawCount++;
-                }
-                gesture::Point& p = s_points[s_pointCount++];
-                mapPoint(rawX, rawY, p);
-                p.id = (int)i;
+    const uint8_t reported = readTouchRaw(data) ? touchCount(data) : 0;
+    if (reported >= 1 && reported <= 2 && touchValid(data)) {
+        for (uint8_t i = 0; i < reported && i < 2; i++) {
+            // Shared frame layout: data[2+6i..5+6i] = point i XH/XL/YH/YL.
+            const int rawX = ((data[2 + 6 * i] & 0x0F) << 8) | data[3 + 6 * i];
+            const int rawY = ((data[4 + 6 * i] & 0x0F) << 8) | data[5 + 6 * i];
+            if (rawX > RAW_W || rawY > RAW_H) continue;
+            if (s_rawCount < 2) {
+                s_rawX[s_rawCount] = rawX;
+                s_rawY[s_rawCount] = rawY;
+                s_rawCount++;
             }
+            gesture::Point& p = s_points[s_pointCount++];
+            mapPoint(rawX, rawY, p);
+            p.id = (int)i;
         }
     }
 
@@ -137,6 +173,19 @@ void buttonsUpdate() {
     const uint32_t now = millis();
     gesture::gestureFeed(now, s_points, s_pointCount);
     gesture::gestureTick(now);
+
+#if defined(BOARD_LCD14H)
+    // Bottom card bar -> two keys. Only a single contact inside the bar counts,
+    // so a two-finger swipe above it is never mistaken for a key press. The bar
+    // spans the full width; the split line matches the drawn card divider.
+    bool barA = false, barC = false;
+    if (s_pointCount == 1 && s_points[0].y >= TOUCH_HIT_Y) {
+        if (s_points[0].x < board::TOUCH_SPLIT_X) barA = true;
+        else if (s_points[0].x >= 2 * board::TOUCH_SPLIT_X) barC = true;
+    }
+    s_barA.update(now, barA);
+    s_barC.update(now, barC);
+#endif
 }
 
 // --- calibration probe ------------------------------------------------------
@@ -171,8 +220,28 @@ void buttonsProbeLatch(int* count, int* rawX, int* rawY) {
 }
 
 // These boards use gestures; the legacy three-zone API always reports "not pressed".
+#if defined(BOARD_LCD14H)
+// The bottom three-zone card bar is also a key surface. The gesture engine owns
+// the screen above it, but on a 240 px tall panel a two-finger horizontal swipe
+// is a thin target, so the bar carries the legacy press-and-hold volume control
+// as a fallback: short press = previous / next bird, long press = quieter /
+// louder. Split at TOUCH_SPLIT_X, the same line the card bar is drawn on.
+bool btnPressedFor(uint8_t index, uint32_t ms) {
+    const uint32_t now = millis();
+    if (index == BTN_A) return s_barA.pressedFor(now, ms);
+    if (index == BTN_C) return s_barC.pressedFor(now, ms);
+    return false;
+}
+
+bool btnWasReleased(uint8_t index) {
+    if (index == BTN_A) return s_barA.takeRelease();
+    if (index == BTN_C) return s_barC.takeRelease();
+    return false;
+}
+#else
 bool btnPressedFor(uint8_t index, uint32_t ms) { (void)index; (void)ms; return false; }
 bool btnWasReleased(uint8_t index) { (void)index; return false; }
+#endif
 
 gesture::Point* buttonsRawPoints(int* count) {
     if (count) *count = s_pointCount;
