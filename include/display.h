@@ -19,9 +19,20 @@ public:
 bool boardDisplayBegin();
 // Return the base class so the same UI code drives CO5300 or ST77916.
 Arduino_GFX& displayGfx();
+#if defined(BOARD_LCD14H)
+// 14-handheld: PA enable lives on the PCA9557 IO expander (bit1), not a GPIO.
+void boardPaEnable(bool enable);
+#else
 Arduino_ESP32QSPI& displayBus();
+#endif
 void displaySetBrightness(uint8_t value);
 void displaySetSleep(bool sleep);
+#if defined(BOARD_LCD14H)
+// Bench diagnostics: dump the PCA9557 output/config registers and the GPIO42
+// input level as the chip actually sees them, plus an I2C bus scan. Used to
+// separate "panel not initialised" from "backlight not lit" on hardware.
+void displayDiag();
+#endif
 // Push the composed frame to the panel. On the 3.5B this transfers the whole
 // PSRAM canvas as one bitmap; on the other boards the UI already drew straight
 // to the panel, so it is a no-op. Call once per frame after all drawing.

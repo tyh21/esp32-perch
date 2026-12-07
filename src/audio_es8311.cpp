@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "board_config.h"
+#include "display.h"          // boardPaEnable() on the 14-handheld
 #include "es8311.h"
 
 #define BLOCK_LEN 256
@@ -150,7 +151,9 @@ void audioSetRunning(bool on) {
             return;
         }
         es8311_voice_mute(s_codec, false);
-#if LYREBIRD_PA_CTRL_PIN >= 0
+#if defined(BOARD_LCD14H)
+        boardPaEnable(true);          // PA_EN on PCA9557 bit1, not a GPIO
+#elif LYREBIRD_PA_CTRL_PIN >= 0
         digitalWrite(LYREBIRD_PA_CTRL_PIN, HIGH);
 #endif
         s_running = true;
@@ -168,7 +171,9 @@ void audioSetRunning(bool on) {
         return;
     }
     es8311_voice_mute(s_codec, true);
-#if LYREBIRD_PA_CTRL_PIN >= 0
+#if defined(BOARD_LCD14H)
+    boardPaEnable(false);         // PA_EN off on PCA9557 bit1
+#elif LYREBIRD_PA_CTRL_PIN >= 0
     digitalWrite(LYREBIRD_PA_CTRL_PIN, LOW);
 #endif
 }

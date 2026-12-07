@@ -34,11 +34,126 @@
 #endif
 
 // ---- buses / panels ----
+// The 14-handheld drives an ST7789 over plain SPI through the IDF esp_lcd stack
+// (see the board branch below); its SPI bus handle comes from spi_bus_initialize,
+// so no Arduino bus object is needed here. The other panels are QSPI and share
+// the same SDIO0..3/SCLK pin layout, so they keep the QSPI bus object.
+#if !defined(BOARD_LCD14H)
 static Arduino_ESP32QSPI s_bus(
     board::LCD_CS, board::LCD_SCLK,
     board::LCD_SDIO0, board::LCD_SDIO1, board::LCD_SDIO2, board::LCD_SDIO3);
+#endif
 
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+// Backlight LEDC channel state, attached in boardDisplayBegin().
+static bool s_blAttached = false;
+#endif
+
+#if defined(BOARD_LCD14H)
+// The vendor BSP configures this panel's backlight with
+// ledc_channel_config_t.flags.output_invert = true, i.e. duty 1023 -> pin LOW
+// -> lit, duty 0 -> pin HIGH -> dark. Arduino's ledcWrite() has no invert flag,
+// so every write goes through here and flips the duty. Without it the pin runs
+// the other way round: duty 1023 at the end of init turned the backlight OFF,
+// which is exactly why the panel flashed white during the white-frame bring-up
+// and then went black once init completed.
+static void blWriteInverted(uint32_t duty) {
+    ledcWrite(board::LCD_BL, 1023u - duty);
+}
+#endif
+
+// Full-frame PSRAM surface the UI composes into, for the boards that push one
+// whole bitmap per frame (3.5B, RLCD-4.2, 14H). Declared up here so every
+// displayGfx()/displayFlush()/displaySurface() branch can see it.
+static PsramCanvas* s_canvas = nullptr;
+
+#if defined(BOARD_LCD14H)
+// ---- ESP32-S3 handheld "14-handheld" display ----
+//
+// This board is driven with the *same* esp_lcd stack the factory ESP-IDF image
+// uses (esp_lcd_new_panel_io_spi + esp_lcd_new_panel_st7789), not the Arduino_GFX
+// ST7789 class. Reason: the vendor binary is the only proven-good reference for
+// this panel, and it differs from Arduino_GFX in exactly the details that keep a
+// panel dark - SPI mode (vendor 2, library 3), pixel clock (vendor 80 MHz),
+// lcd_cmd/param bit width, and the init command table. Reusing the IDF driver
+// removes all of that guesswork.
+//
+// Drawing still goes through Arduino_GFX: the UI paints into a full-frame PSRAM
+// canvas, and displayFlush() hands the finished frame to EspLcdPanel, whose
+// draw16bitRGBBitmap() is a single esp_lcd_panel_draw_bitmap() of the whole
+// screen - the same full-frame blit that is proven to address the panel
+// correctly on the other boards in this project.
+#include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_ops.h"
+#include "esp_lcd_panel_vendor.h"
+#include "driver/spi_master.h"
+
+class EspLcdPanel : public Arduino_G {
+public:
+    EspLcdPanel(int16_t w, int16_t h) : Arduino_G(w, h) {}
+    bool begin(int32_t) override { return s_panel != nullptr; }
+    void drawBitmap(int16_t, int16_t, uint8_t*, int16_t, int16_t, uint16_t, uint16_t) override {}
+    void drawIndexedBitmap(int16_t, int16_t, uint8_t*, uint16_t*, int16_t, int16_t, int16_t) override {}
+    void draw3bitRGBBitmap(int16_t, int16_t, uint8_t*, int16_t, int16_t) override {}
+    void draw24bitRGBBitmap(int16_t, int16_t, uint8_t*, int16_t, int16_t) override {}
+    void draw16bitRGBBitmap(int16_t x, int16_t y, uint16_t* bitmap,
+                            int16_t w, int16_t h) override;
+    static esp_lcd_panel_handle_t s_panel;
+};
+esp_lcd_panel_handle_t EspLcdPanel::s_panel = nullptr;
+
+void EspLcdPanel::draw16bitRGBBitmap(int16_t x, int16_t y, uint16_t* bitmap,
+                                     int16_t w, int16_t h) {
+    if (!s_panel || !bitmap) return;
+    // The canvas lives in PSRAM, which SPI DMA cannot address directly: IDF
+    // bounces every transfer through a private buffer allocated in internal RAM
+    // (setup_dma_priv_buffer). A whole 320x240x2 = 153600-byte frame is far
+    // beyond the ~32 KB of internal RAM left at this point, so that allocation
+    // always failed ("Failed to allocate priv TX buffer") and nothing was drawn.
+    // The vendor BSP sidesteps this with max_transfer_sz = 320*40*2 and a
+    // row-by-row blit; we push the frame in the same 40-row bands, which keeps
+    // each bounce buffer at 25600 bytes.
+    static constexpr int16_t kRowsPerBand = 40;
+    for (int16_t row = 0; row < h; row += kRowsPerBand) {
+        const int16_t n = (int16_t)((h - row < kRowsPerBand) ? (h - row) : kRowsPerBand);
+        esp_lcd_panel_draw_bitmap(s_panel, x, y + row, x + w, y + row + n,
+                                  bitmap + (size_t)row * w);
+    }
+}
+
+static EspLcdPanel s_gfx(board::LCD_WIDTH, board::LCD_HEIGHT);
+
+// PCA9557 (I2C 0x19): bit0 = LCD_CS (active low), bit1 = PA_EN (active high),
+// bit2 = DVP_PWDN. Vendor init: config port 0xf8 (bits 0..2 outputs),
+// output port 0x05 (CS inactive-high, PA on) - we mirror that exactly.
+static constexpr int PCA_ADDR = 0x19;
+static void pca9557Write(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(PCA_ADDR);
+    Wire.write(reg);
+    Wire.write(val);
+    Wire.endTransmission();
+}
+static uint8_t pca9557Read(uint8_t reg) {
+    Wire.beginTransmission(PCA_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return 0;
+    if (Wire.requestFrom((uint8_t)PCA_ADDR, (uint8_t)1) != 1) return 0;
+    return (uint8_t)Wire.read();
+}
+// Read-modify-write so PA_EN and DVP_PWDN are never clobbered by a CS change.
+static void pca9557SetBit(uint8_t bit, bool level) {
+    uint8_t cfg = pca9557Read(0x03);
+    const uint8_t bitMask = (uint8_t)(1u << bit);
+    if ((cfg & bitMask) != 0) {          // ensure the pin is an output
+        cfg &= (uint8_t)~bitMask;
+        pca9557Write(0x03, cfg);
+    }
+    uint8_t out = pca9557Read(0x01);
+    out = level ? (uint8_t)(out | bitMask) : (uint8_t)(out & (uint8_t)~bitMask);
+    pca9557Write(0x01, out);
+}
+static void lcdCs(bool active) { pca9557SetBit(0, !active); }  // CS active low
+#elif defined(BOARD_LCD35B)
 // AXS15231B native 320x480 portrait panel, driven at rotation 0.
 //
 // WHY rotation 0 and NOT 1:
@@ -76,11 +191,10 @@ static Arduino_AXS15231B s_gfx(&s_bus, GFX_NOT_DEFINED, 0 /*rot*/, false /*ips*/
                                0, 0, 0, 0,
                                axs15231b_35b_init, sizeof(axs15231b_35b_init));
 #endif
-// Full-screen portrait surface the UI draws into. Same 320x480 geometry as the
-// panel, rotation 0, so Arduino_Canvas's flush() is a straight full-frame copy.
-static PsramCanvas* s_canvas = nullptr;
+// Full-screen portrait surface the UI draws into (declared once above). Same
+// 320x480 geometry as the panel, rotation 0, so Arduino_Canvas's flush() is a
+// straight full-frame copy.
 static constexpr int TCA_ADDR = 0x20;
-static bool s_blAttached = false;
 
 static void tcaWrite(uint8_t reg, uint8_t val) {
     Wire.beginTransmission(TCA_ADDR);
@@ -140,7 +254,6 @@ static void pulseResetBit(uint8_t bit) {
 // 面板只有黑白两级（1 bpp）而且没有背光，所以 UI 画在整屏 PSRAM 画布里，
 // displayFlush() 再把整帧抖动成 1 bpp、按厂商排布打包后一次推给面板。
 static St7305Panel s_panel(board::LCD_WIDTH, board::LCD_HEIGHT);
-static PsramCanvas* s_canvas = nullptr;
 #else
 static Arduino_CO5300 s_gfx(
     &s_bus, board::LCD_RESET, 0, board::LCD_WIDTH, board::LCD_HEIGHT, 0, 0, 0, 0);
@@ -347,6 +460,105 @@ bool boardDisplayBegin() {
     }
     displaySetBrightness(200);
     return ok;
+#elif defined(BOARD_LCD14H)
+    // Vendor bsp_display_new() order, mirrored:
+    //   bsp_i2c_init (Wire.begin above) -> pca9557_init (config 0xf8,
+    //   output 0x05: CS high/inactive, PA_EN on, DVP pwdn) -> backlight off
+    //   -> spi_bus_initialize -> lcd_cs(0) -> panel reset/init -> backlight on.
+    // We keep CS low permanently after init (single device on SPI3).
+    Wire.setClock(400000);
+    pca9557Write(0x03, 0xF8);        // bits 0..2 outputs
+    pca9557Write(0x01, 0x05);        // CS=1 inactive, PA_EN=1, DVP_PWDN=0
+    // Backlight: the vendor BSP drives GPIO42 with LEDC timer0/channel0, 5 kHz,
+    // 10-bit, and flags.output_invert = true (full duty -> pin LOW).
+    s_blAttached = ledcAttach(board::LCD_BL, 5000, 10);
+    blWriteInverted(0);   // dark during init
+
+    // ---- vendor bsp_display_new(), verbatim ----
+    const spi_bus_config_t buscfg = {
+        .mosi_io_num = board::LCD_MOSI,
+        .miso_io_num = GPIO_NUM_NC,
+        .sclk_io_num = board::LCD_SCLK,
+        .quadwp_io_num = GPIO_NUM_NC,
+        .quadhd_io_num = GPIO_NUM_NC,
+        .max_transfer_sz = board::LCD_WIDTH * 40 * sizeof(uint16_t),
+    };
+    esp_err_t err = spi_bus_initialize((spi_host_device_t)SPI3_HOST, &buscfg,
+                                       SPI_DMA_CH_AUTO);
+    if (err != ESP_OK) {
+        Serial.printf("display: spi_bus_initialize 0x%x\n", err);
+        return false;
+    }
+
+    esp_lcd_panel_io_handle_t io = nullptr;
+    esp_lcd_panel_io_spi_config_t ioCfg = {};
+    ioCfg.dc_gpio_num = board::LCD_DC;
+    ioCfg.cs_gpio_num = -1;           // CS lives on the PCA9557, driven by hand
+    ioCfg.pclk_hz = 80000000;         // vendor BSP_LCD_PIXEL_CLOCK_HZ
+    ioCfg.lcd_cmd_bits = 8;
+    ioCfg.lcd_param_bits = 8;
+    ioCfg.spi_mode = 2;               // vendor .spi_mode = 2
+    ioCfg.trans_queue_depth = 10;
+    err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)SPI3_HOST, &ioCfg, &io);
+    if (err != ESP_OK) {
+        Serial.printf("display: new_panel_io_spi 0x%x\n", err);
+        return false;
+    }
+
+    esp_lcd_panel_dev_config_t panelCfg = {};
+    panelCfg.reset_gpio_num = -1;
+    panelCfg.rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB;
+    panelCfg.bits_per_pixel = 16;
+    // Pixel endianness. The vendor app feeds the panel from LVGL with
+    // CONFIG_LV_COLOR_16_SWAP=y, i.e. already byte-swapped, which matches IDF's
+    // big-endian default. We draw with Arduino_GFX instead, which produces plain
+    // little-endian uint16 RGB565, so the default sent every colour pair
+    // reversed: white (0xFFFF) survived, but the orange title (0xFD20) arrived
+    // as 0x20FD - pink - exactly the fault seen on hardware. Asking the panel
+    // for little-endian data fixes it in the controller instead of byteswapping
+    // 153600 bytes per frame in software.
+    panelCfg.data_endian = LCD_RGB_DATA_ENDIAN_LITTLE;
+    esp_lcd_panel_handle_t panel = nullptr;
+    err = esp_lcd_new_panel_st7789(io, &panelCfg, &panel);
+    if (err != ESP_OK) {
+        Serial.printf("display: new_panel_st7789 0x%x\n", err);
+        return false;
+    }
+
+    esp_lcd_panel_reset(panel);
+    lcdCs(true);                      // lcd_cs(0): CS active (low)
+    esp_lcd_panel_init(panel);
+    esp_lcd_panel_invert_color(panel, true);
+    esp_lcd_panel_swap_xy(panel, true);
+    esp_lcd_panel_mirror(panel, true, false);
+
+    EspLcdPanel::s_panel = panel;
+
+    // Match the vendor bring-up: white frame, DISPON, then backlight on.
+    for (int y = 0; y < board::LCD_HEIGHT; y++) {
+        static uint16_t line[320];
+        for (int i = 0; i < board::LCD_WIDTH; i++) line[i] = 0xFFFF;
+        esp_lcd_panel_draw_bitmap(panel, 0, y, board::LCD_WIDTH, y + 1, line);
+    }
+    esp_lcd_panel_disp_on_off(panel, true);
+    boardPaEnable(true);
+    blWriteInverted(1023);   // lit
+
+    // Full-frame PSRAM canvas: the UI composes locally and displayFlush() pushes
+    // the whole screen in one esp_lcd_panel_draw_bitmap().
+    s_canvas = new PsramCanvas(board::LCD_WIDTH, board::LCD_HEIGHT,
+                               (Arduino_G*)&s_gfx, 0, 0, 0);
+    const bool canvasOk = s_canvas && s_canvas->begin();
+    if (!canvasOk) {
+        delete s_canvas;
+        s_canvas = nullptr;
+        Serial.println("display: 14H 画布分配失败");
+        return false;
+    }
+    if (s_canvas) s_canvas->fillScreen(RGB565_WHITE);
+    s_canvas->flush();
+    Serial.println("display: ST7789 320x240 landscape ok (esp_lcd vendor path)");
+    return true;
 #elif defined(BOARD_LCD185C)
     // TCA9554: EXIO1=触摸复位, EXIO2=LCD 复位 (输出)
     tcaWrite(0x03, 0xFC);
@@ -397,7 +609,7 @@ bool boardDisplayBegin() {
 // per frame is the only write path confirmed to address the whole panel
 // correctly (see the note on s_canvas).
 
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
 Arduino_GFX& displayGfx() { return s_canvas ? (Arduino_GFX&)*s_canvas : (Arduino_GFX&)s_gfx; }
 #elif defined(BOARD_RLCD42)
 // UI 一律画在整屏画布上；画布没建起来时退回面板对象（此时绘制是空操作）。
@@ -405,13 +617,19 @@ Arduino_GFX& displayGfx() { return s_canvas ? (Arduino_GFX&)*s_canvas : (Arduino
 #else
 Arduino_GFX& displayGfx() { return s_gfx; }
 #endif
+#if defined(BOARD_LCD14H)
+// PA enable lives on the PCA9557 IO expander (bit1), not a GPIO, and the panel
+// bus is plain SPI - there is no QSPI bus object to hand back on this board.
+void boardPaEnable(bool enable) { pca9557SetBit(1, enable); }   // PA_EN high = on
+#else
 Arduino_ESP32QSPI& displayBus() { return s_bus; }
+#endif
 
-#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42) || defined(BOARD_LCD14H)
 // Push the composed frame. Arduino_Canvas::flush() calls the panel's
 // draw16bitRGBBitmap(0, 0, framebuffer, w, h) - one full-frame transfer.
 // On the RLCD-4.2 that call is what dithers the frame down to 1 bpp and
-// pushes it to the ST7305.
+// pushes it to the ST7305; on the 14H it is one esp_lcd_panel_draw_bitmap().
 void displayFlush() { if (s_canvas) s_canvas->flush(); }
 #else
 // No intermediate surface to push: drawing already went to the panel. Kept as a
@@ -424,7 +642,7 @@ void displayFlush() {}
 // a band flush lands in the frame that displayFlush() will push. On the other
 // boards both are the panel itself, so their behaviour is unchanged.
 Arduino_G& displaySurface() {
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
     return s_canvas ? (Arduino_G&)*s_canvas : (Arduino_G&)s_gfx;
 #elif defined(BOARD_RLCD42)
     return s_canvas ? (Arduino_G&)*s_canvas : (Arduino_G&)s_panel;
@@ -436,7 +654,7 @@ Arduino_G& displaySurface() {
 // Only the canvas keeps a readable copy of the frame; the other boards write
 // through to an SPI panel, so there is nothing to hand back.
 uint16_t* displayFrameBuffer() {
-#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42) || defined(BOARD_LCD14H)
     return s_canvas ? s_canvas->getFramebuffer() : nullptr;
 #else
     return nullptr;
@@ -453,6 +671,12 @@ void displaySetBrightness(uint8_t value) {
 #elif defined(BOARD_RLCD42)
     // 全反射屏没有背光，亮度不可调（屏幕靠环境光成像），这里直接忽略。
     (void)value;
+#elif defined(BOARD_LCD14H)
+    // Vendor: LEDC timer0/ch0, 5 kHz, 10-bit, output_invert = true -> the pin is
+    // driven LOW for full brightness, so the duty must be inverted here.
+    if (!s_blAttached) return;
+    if (value == 0) { blWriteInverted(0); return; }   // full off, skip PWM
+    blWriteInverted((uint32_t)value * 1023u / 255u);
 #else
     s_gfx.setBrightness(value);
 #endif
@@ -468,8 +692,41 @@ void displaySetSleep(bool sleep) {
 #if defined(BOARD_RLCD42)
     if (sleep) s_panel.displayOff();
     else s_panel.displayOn();
+#elif defined(BOARD_LCD14H)
+    if (EspLcdPanel::s_panel) esp_lcd_panel_disp_on_off(EspLcdPanel::s_panel, !sleep);
 #else
     if (sleep) s_gfx.displayOff();
     else s_gfx.displayOn();
 #endif
 }
+
+#if defined(BOARD_LCD14H)
+// Read back what the hardware actually sees. PCA9557 config (0x03) should read
+// 0xF8 and output (0x01) should show bit0=CS. GPIO42 is sampled as an input to
+// prove the LEDC peripheral is really driving the pad.
+void displayDiag() {
+    Serial.println("diag: ---- 14H 硬件状态 ----");
+    // I2C scan
+    Serial.print("diag: I2C 扫描:");
+    for (uint8_t a = 0x08; a < 0x78; a++) {
+        Wire.beginTransmission(a);
+        if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", a);
+    }
+    Serial.println();
+    const uint8_t cfg = pca9557Read(0x03);
+    const uint8_t out = pca9557Read(0x01);
+    Serial.printf("diag: PCA9557 cfg(0x03)=0x%02X out(0x01)=0x%02X\n", cfg, out);
+    Serial.printf("diag:   LCD_CS=%d PA_EN=%d DVP_PWDN=%d\n",
+                  out & 0x01, (out >> 1) & 0x01, (out >> 2) & 0x01);
+    // GPIO42 as input (external drive may fight; brief sample only)
+    pinMode(board::LCD_BL, INPUT);
+    delay(5);
+    const int lvl = digitalRead(board::LCD_BL);
+    pinMode(board::LCD_BL, OUTPUT);
+    Serial.printf("diag: GPIO42 采样=%d（输入模式，仅瞬间）\n", lvl);
+    // Panel ID readback is not wired here; report the driver state instead.
+    Serial.printf("diag: esp_lcd panel=%p %dx%d\n", (void*)EspLcdPanel::s_panel,
+                  (int)board::LCD_WIDTH, (int)board::LCD_HEIGHT);
+    Serial.println("diag: ---- end ----");
+}
+#endif

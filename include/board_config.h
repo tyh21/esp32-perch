@@ -7,6 +7,7 @@
 //   BOARD_LCD185C    : Waveshare ESP32-S3-Touch-LCD-1.85C  (ST77916 360x360, CST816, no PMIC, SDMMC)
 //   BOARD_LCD35B     : Waveshare ESP32-S3-Touch-LCD-3.5B   (AXS15231B 480x320, AXS15231B touch, AXP2101, SDMMC)
 //   BOARD_RLCD42     : Waveshare ESP32-S3-RLCD-4.2         (ST7305 400x300 mono 1bpp, no touch, no PMIC)
+//   BOARD_LCD14H     : ESP32-S3 handheld "14-handheld"     (ST7789 320x240 SPI, FT5x06 touch, ES8311, no PMIC)
 
 namespace board {
 
@@ -113,6 +114,65 @@ constexpr int16_t TOUCH_MODE_Y = 284;
 constexpr int16_t TOUCH_SPLIT_X = 180;
 constexpr bool BOARD_HAS_SDMMC = true;
 
+#elif defined(BOARD_LCD14H)
+
+// ---- ESP32-S3 handheld "14-handheld" (SZP方案板) ----
+// Panel: ST7789 320x240 over SPI3 (MOSI=40, SCLK=41, DC=39, CS via PCA9557 bit0)。
+// Vendor IDF: swap_xy(1)+mirror(x=1,y=0) -> landscape 320x240 view.
+// Touch: FT5x06 @0x38 (SDA=1/SCL=2), native portrait RAM coords, same transform.
+// Audio: ES8311 @0x18 (I2S1). PA_EN = PCA9557 bit1. No PMIC.
+// Backlight: GPIO42, active LOW (vendor drives it through LEDC with
+// flags.output_invert = true; duty 1023 -> pin LOW -> lit).
+constexpr int8_t LCD_SDIO0 = -1;   // SPI 模式，不用 QSPI
+constexpr int8_t LCD_SDIO1 = -1;
+constexpr int8_t LCD_SDIO2 = -1;
+constexpr int8_t LCD_SDIO3 = -1;
+constexpr int8_t LCD_SCLK = 41;
+constexpr int8_t LCD_MOSI = 40;
+constexpr int8_t LCD_DC = 39;
+constexpr int8_t LCD_RESET = -1;
+constexpr int8_t LCD_CS = -1;      // CS 由 PCA9557 bit0 驱动
+constexpr int16_t LCD_WIDTH = 320;
+constexpr int16_t LCD_HEIGHT = 240;
+constexpr int8_t LCD_BL = 42;
+
+constexpr int8_t IIC_SDA = 1;
+constexpr int8_t IIC_SCL = 2;
+constexpr int8_t TP_INT = -1;
+constexpr int8_t TP_RST = -1;
+constexpr uint8_t TP_ADDR = 0x38;  // FT5x06
+
+constexpr int8_t I2S_MCLK = 38;
+constexpr int8_t I2S_BCLK = 14;
+constexpr int8_t I2S_LRCK = 13;
+constexpr int8_t I2S_DOUT = 45;
+constexpr int8_t I2S_DIN = 12;
+constexpr int8_t PA_CTRL = -1;     // PA_EN 在 PCA9557 bit1，非 GPIO
+
+// SD 卡走 SDMMC（1-bit）
+constexpr int8_t SD_CLK = 47;
+constexpr int8_t SD_CMD = 48;
+constexpr int8_t SD_D0 = 21;
+constexpr int8_t SD_SCK = -1;
+constexpr int8_t SD_MISO = -1;
+constexpr int8_t SD_MOSI = -1;
+constexpr int8_t SD_CS = -1;
+
+// 触摸热区：320x240 横屏，底部三键条约 190..240。
+constexpr int16_t TOUCH_HIT_Y = 194;
+constexpr int16_t TOUCH_MODE_Y = 194;
+constexpr int16_t TOUCH_SPLIT_X = 106;
+
+// FT5x06 原生 240x320 竖向坐标；UI 用 320x240 横屏。
+// 逻辑 x = rawY, y = 239 - rawX  ->  即 SWAP_XY + MIRROR_Y。
+// 与 vendor (swap_xy=1, mirror_x=1) 等价方向，实测四角后再定 MIRROR_X/Y。
+constexpr int16_t TP_RAW_W = 240;
+constexpr int16_t TP_RAW_H = 320;
+constexpr bool TP_SWAP_XY = true;
+constexpr bool TP_MIRROR_X = false;
+constexpr bool TP_MIRROR_Y = true;
+constexpr bool BOARD_HAS_SDMMC = true;
+
 #elif defined(BOARD_RLCD42)
 
 // ---- Waveshare ESP32-S3-RLCD-4.2 ----
@@ -215,7 +275,7 @@ constexpr bool BOARD_HAS_SDMMC = false;
 }  // namespace board
 
 // 编译期可判定的板级能力（#if 需要全局作用域常量）
-#if defined(BOARD_LCD35B) || defined(BOARD_LCD185C) || defined(BOARD_RLCD42)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD185C) || defined(BOARD_RLCD42) || defined(BOARD_LCD14H)
 #define LYREBIRD_HAS_SDMMC 1
 #else
 #define LYREBIRD_HAS_SDMMC 0
@@ -225,6 +285,8 @@ constexpr bool BOARD_HAS_SDMMC = false;
 #define LYREBIRD_PA_CTRL_PIN (-1)
 #elif defined(BOARD_LCD185C)
 #define LYREBIRD_PA_CTRL_PIN (15)
+#elif defined(BOARD_LCD14H)
+#define LYREBIRD_PA_CTRL_PIN (-1)   // PA_EN on PCA9557, driven by display.cpp
 #else
 #define LYREBIRD_PA_CTRL_PIN (46)
 #endif

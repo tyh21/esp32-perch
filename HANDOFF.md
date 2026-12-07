@@ -1,16 +1,16 @@
 # HANDOFF — Lyrebird for Waveshare ESP32-S3 boards
 
-Current state only. This edition supports four Waveshare ESP32-S3 boards through
+Current state only. This edition supports five ESP32-S3 boards through
 PlatformIO envs (`waveshare-amoled-2-16`, `waveshare-lcd-1-85c`, `waveshare-lcd-3-5b`,
-`waveshare-rlcd-4-2`)
+`waveshare-rlcd-4-2`, `handheld-14h`)
 and still drops Fire/CoreS3, M5Unified and their media/flasher variants.
 
 ## Multi-board layout
 
 Board differences live in a single compile-time branch of `include/board_config.h`
-(`BOARD_LCD35B`, `BOARD_LCD185C`, `BOARD_RLCD42`, default AMOLED). Everything else
-keys off the globals it exports: `board::LCD_*`, `board::TP_*`, `board::SD_*`,
-`LYREBIRD_HAS_SDMMC` and `LYREBIRD_PA_CTRL_PIN`.
+(`BOARD_LCD35B`, `BOARD_LCD185C`, `BOARD_RLCD42`, `BOARD_LCD14H`, default AMOLED).
+Everything else keys off the globals it exports: `board::LCD_*`, `board::TP_*`,
+`board::SD_*`, `LYREBIRD_HAS_SDMMC` and `LYREBIRD_PA_CTRL_PIN`.
 
 | env | panel | touch | storage | notes |
 | --- | --- | --- | --- | --- |
@@ -18,6 +18,7 @@ keys off the globals it exports: `board::LCD_*`, `board::TP_*`, `board::SD_*`,
 | `waveshare-lcd-1-85c` | ST77916 360×360, SPI2 | CST816 on `0x15` | SDMMC 1-bit | TCA9554 EXIO1/EXIO2 resets |
 | `waveshare-lcd-3-5b` | AXS15231B 480×320, SPI2, LEDC backlight | AXS15231B on `0x3B`, two contacts | SDMMC 1-bit | gesture-only input |
 | `waveshare-rlcd-4-2` | ST7305 400×300 mono, SPI, no backlight | none | none | KEY/BOOT keys only |
+| `handheld-14h` | ST7789 320×240, SPI3 40 MHz, GPIO42 backlight (on/off) | FT5x06 on `0x38`, two contacts | SDMMC 1-bit | CS + PA_EN on PCA9557 `0x19` |
 
 ### LCD-3.5B specifics
 
@@ -233,6 +234,77 @@ in 2-row units, and the byte layout packs **2 columns × 4 rows into one byte**.
 - **Layout**: header 0–76, volume bar 76–82, galaxy band 86–224 (388×138),
   three-card bar 232–300.
 
+### handheld-14h specifics
+
+The fifth board is the `14-handheld` ESP32-S3 handheld (vendor project at
+`/Users/tianyaohui/14-handheld`, pin map from its `main/esp32_s3_szp.h`). It is a
+different family from the four Waveshare boards: 16 MB flash in **DIO** mode, octal
+PSRAM at 80 MHz, ST7789 at 240×320, FT5x06 touch, ES8311 audio, SDMMC 1-bit, and
+**no PMIC**.
+
+- **ST7789 must be constructed with the native 240×320 and then rotated.**
+  `Arduino_ST7789(&s_bus, GFX_NOT_DEFINED, 1, true, 240, 320)` gives a 320×240
+  landscape viewport. Passing 320×240 first and asking for rotation 1 produces a
+  reversed 240×320 instead. Rotation 1 maps to `MADCTL = MX|MV`, which is exactly
+  what the vendor firmware does with `swap_xy(true) + mirror(true, false)`;
+  `ips=true` turns INVON on.
+- **`Arduino_HWSPI` takes `dc` as its FIRST constructor argument**, not last:
+  `Arduino_HWSPI s_bus(GFX_NOT_DEFINED, board::LCD_DC, board::LCD_SCLK, board::LCD_MOSI)`.
+- **CS and the audio PA enable sit on a PCA9557 (`0x19`), and it only has ONE output
+  register.** Every write clobbers the other bits, so both the CS toggle and
+  `boardPaEnable()` do read-modify-write on register `0x01`. Boot order is: `Wire`
+  at 400 kHz → write config `0x03 = 0xF8`, output `0x01 = 0x05` (CS released, PA off)
+  → backlight off → assert CS → `s_gfx.begin(40000000)` → release CS → backlight on.
+- **Refresh path is HWSPI incremental, like 1.85C/AMOLED — not a full-screen canvas.**
+  Only changed regions are redrawn, so 320×240 does not pay the full-frame bandwidth
+  the 3.5B does. Do not port the 3.5B canvas approach here.
+- **Backlight is a plain GPIO42 switch, no PWM.** `displaySetBrightness()` on this
+  board only thresholds (0 = off, anything else = on). There is no dimming ramp.
+- **`displayBus()` is used nowhere in the tree**, so for 14H the header declares
+  `boardPaEnable(bool)` in its place; `audio_es8311.cpp` calls it around amp enable
+  and shutdown.
+- **FT5x06 reads 13 bytes from register `0x02`** and maps them into the same buffer
+  layout AXS15231B produces (`data[1]` = contact count, `data[2..13]` = point
+  records). `mapPoint()` and the whole gesture engine are therefore reused unchanged.
+  `TP_RAW_W/TP_RAW_H` are 240/320 (native), and the current
+  `TP_SWAP_XY=true / TP_MIRROR_X=false / TP_MIRROR_Y=true` is **derived from the
+  rotation-1 MADCTL, not yet verified corner-by-corner on hardware**.
+- **The on-screen settings page is NOT enabled on 14H.** `settings_page.cpp` is
+  entirely wrapped in `#if defined(BOARD_LCD35B)` and laid out for 320×480, which
+  does not fit 320×240. The serial `settings` and `tap` commands remain 3.5B-only.
+  `Action::Long` still routes to `settingsOpen()`, which is a no-op here.
+- **`chineseTextDrawBuffer()` silently refuses lines taller than its buffer**
+  (size 2 ≈ 30 px, size 1 ≈ 17 px, size 3 ≈ 49 px). The 14H header is 52 px, so the
+  bird name is capped at size 2 via `NAME_MAX_SIZE = 2`, with
+  `NAME_Y_FOR(size) = (2 - size) * 4` keeping smaller names vertically centred.
+- **Layout**: name 0–34 (max width 220 px), subtitle 34–52 with the volume percent in
+  the top-right corner, volume bar 52–55 (3 px), galaxy band 57–180 (308×123),
+  three-card bar 184–240 (56 px). The band is small, so the galaxy scale
+  (`min(w/310, h/147)`) lands around 0.82 and the stars read smaller than on the
+  bigger boards — accepted trade-off.
+- **`s_headPixels` is sized `LCD_WIDTH * HEAD_H`**, not the old hardcoded
+  "at least 70 rows" formula, so the 52-px header does not over-allocate on this board.
+- **The parked/schedule-standby page has its own 320×240 layout.**
+  `drawStandbyPage()` was written for the 3.5B/AMOLED 320×480 geometry; on a 240-px
+  panel its 现在 / 下次 / 轻触 lines (y = 262 / 296 / 386) fell straight off the
+  bottom edge, so the parked screen looked half-empty. It now picks its
+  coordinates per board (title y=6 size 2, windows from y=38 step 30, now y=104,
+  next y=138, net state y=172 size 1, hint y=204), verified to end at y=234
+  inside the 240-px frame. The 480-px boards keep the original numbers.
+
+### Cross-board fix landed during the 14H port
+
+- **`settime` never worked on ANY board, and this was an upstream bug, not a port
+  regression.** `handleCommand()` had a stray empty `else if (!strcmp(verb,
+  "settime")) {}` branch at the top of the dispatch chain (introduced with the
+  12/4 `7f7d163 增加定时` commit), which swallowed the verb before the real
+  implementation further down could ever run — so `settime YYYY-MM-DD HH:MM:SS`
+  silently did nothing and `time` still reported `未知`. The empty branch is
+  removed; the documented command now sets both the system clock and the RTC.
+  Verified on the 14H: `settime 2026-12-07 12:34:56` → `settime: 已写入系统时钟与 RTC`,
+  `time` reports `2026-12-07 12:34:56`, and the schedule tick immediately parked
+  the device because 12:34 is outside the 07:00–08:00 window.
+
 ## Frozen sources
 
 - Lyrebird: `9e213a6a8a26f7b67444b732f2d28b52a0f24a46`.
@@ -296,6 +368,23 @@ The fourth env, `waveshare-rlcd-4-2`, was added and compiles clean on **both** h
 `build_rlcd42_win.log`). The final numbers are RAM 221600 / 327680 (67.6%) and flash
 2574003 / 16777216 (15.3%). The merged image is also kept as `perch-rlcd42.bin`.
 
+The fifth env, `handheld-14h`, was ported onto this 12/4 baseline (it had only ever
+existed on the older 12/1 tree) and compiles clean on macOS (PlatformIO 6.1.19,
+pioarduino 55.03.311). **All five envs were rebuilt together and are green:**
+
+```
+handheld-14h          SUCCESS   00:00:56        RAM 193892 / 327680 (59.2%)   flash 2555399 (15.2%)
+waveshare-amoled-2-16 SUCCESS   00:01:30        RAM 268824 / 327680 (82.0%)   flash 2568007 (15.3%)
+waveshare-lcd-3-5b    SUCCESS   00:01:08        RAM 210984 / 327680 (64.4%)   flash 2622034 (15.6%)
+waveshare-lcd-1-85c   SUCCESS   00:01:00        RAM 160696 / 327680 (49.0%)   flash 2577827 (15.4%)
+waveshare-rlcd-4-2    SUCCESS   00:01:01        RAM 221600 / 327680 (67.6%)   flash 2573551 (15.3%)
+```
+
+(The four Waveshare numbers moved up from the older table below because the 12/4
+baseline added `net_time`, `rtc_clock`, `schedule` and `settings_page`; the RLCD-4.2
+flash figure is the same env built after those modules landed. Only the SdFat
+`__has_include(FS.h)` `#warning` remains, and it is upstream, not ours.)
+
 Flashing on Windows is more reliable through esptool directly than through the
 PlatformIO upload target (which hung once on the COM port):
 
@@ -311,6 +400,7 @@ progress bar die with `UnicodeEncodeError` half way through the write.
 
 | env | RAM | flash |
 | --- | --- | --- |
+| `handheld-14h` | 193892 / 327680 (59.2%) | 2555399 / 16777216 (15.2%) |
 | `waveshare-lcd-3-5b` | 187180 / 327680 (57.1%) | 2006459 / 16777216 (12.0%) |
 | `waveshare-lcd-1-85c` | 136920 / 327680 (41.8%) | 1966312 / 16777216 (11.7%) |
 | `waveshare-amoled-2-16` | 244912 / 327680 (74.7%) | 1943852 / 16777216 (11.6%) |

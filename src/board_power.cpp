@@ -2,11 +2,12 @@
 
 #include "board_config.h"
 
-#if defined(BOARD_LCD185C) || defined(BOARD_RLCD42)
+#if defined(BOARD_LCD185C) || defined(BOARD_RLCD42) || defined(BOARD_LCD14H)
 
-// 1.85C and RLCD-4.2 have no PMIC (AXP2101): the 4.2" board manages its
-// 18650 cell with discrete circuitry, not with an I2C PMIC. Power-off is not
-// available; the UI "sleep" path simply blanks the panel and stays paused.
+// 1.85C / RLCD-4.2 / 14-handheld have no PMIC (AXP2101): the 4.2" board manages
+// its 18650 cell with discrete circuitry, not with an I2C PMIC, and the
+// 14-handheld is USB powered. Power-off is not available; the UI "sleep" path
+// simply blanks the panel and stays paused (the next touch wakes it).
 bool boardPowerBegin() { return false; }
 void boardPowerShutdown() {}
 

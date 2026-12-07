@@ -11,7 +11,7 @@
 #include "chorus.h"
 #include "display.h"
 #include "chinese_text.h"
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
 #include "gesture.h"
 #endif
 #if LYREBIRD_FONT_UPLOAD
@@ -84,6 +84,31 @@ static bool s_schedPlaying = false; // the window (or a manual override) says pl
 static bool s_manualPlay = false;   // user woke a standby device outside the window
 static int s_lastSyncDay = -1;      // day-of-year of the last daily NTP resync
 
+// Volume ramp while a scheduled window plays: start quiet so a 07:30 wake does
+// not open at full volume, then ease up over the first minutes. Only the
+// automatic window does this - a manual wake or a gesture cancels it, because
+// the user is right there and already knows what they asked for.
+static bool s_volRampActive = false;
+static uint32_t s_volRampStartMs = 0;
+#define VOL_RAMP_LOW 0.15f          // 15% at the moment the window opens
+#define VOL_RAMP_HIGH 0.30f         // 30% once the ramp has finished
+// Ten minutes is the real ramp. The variable copy exists so `ramp <seconds>`
+// can shorten it for a bench check without a rebuild (see handleCommand).
+#define VOL_RAMP_MS_DEFAULT (10 * 60 * 1000UL)
+static uint32_t s_volRampMs = VOL_RAMP_MS_DEFAULT;
+
+// Touch calibration probe. `tp` parks the device in a dedicated screen that
+// draws four corner targets plus a crosshair wherever the finger lands, and
+// prints the raw controller coordinates next to the mapped logical ones. It
+// exists because the 14-handheld's touch transform (swap/mirror) is inferred
+// from the panel MADCTL, not measured, and a wrong guess is invisible until
+// someone tries to press a button in the corner.
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+static bool s_tpProbe = false;
+static int s_tpProbeLastRawX = -1, s_tpProbeLastRawY = -1;
+static int s_tpProbeLastMapX = -1, s_tpProbeLastMapY = -1;
+#endif
+
 // Play counter, persisted. The slot the device is on lives in NVS, so a cold
 // boot after the pause-timeout shutdown resumes the tour where it stopped
 // instead of restarting at the all-birds chorus. One write per slot change - a
@@ -134,7 +159,7 @@ static void printSchedule() {
     }
 }
 
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
 // Set by the gesture handler (called from buttonsUpdate) and consumed by loop().
 static bool s_chromeDirty = false;
 static bool s_fullDirty = false;
@@ -144,6 +169,9 @@ static void onGesture(gesture::Action action, float x, float) {
     // The settings page owns the panel while it is open; a two-finger swipe or a
     // two-finger double tap underneath it would fight the on-screen buttons.
     if (settingsActive()) return;
+    // Any deliberate volume gesture ends the scheduled-window ramp: the user is
+    // setting a level by hand and the ramp must not keep overriding it.
+    if (action == gesture::Action::Volume) s_volRampActive = false;
     switch (action) {
         case gesture::Action::Begin:
         case gesture::Action::TwoBegin:
@@ -193,6 +221,8 @@ void setup() {
     Serial.println("Lyrebird starting on Waveshare ESP32-S3-Touch-LCD-1.85C");
 #elif defined(BOARD_RLCD42)
     Serial.println("Lyrebird starting on Waveshare ESP32-S3-RLCD-4.2");
+#elif defined(BOARD_LCD14H)
+    Serial.println("Lyrebird starting on ESP32-S3 handheld 14-handheld (ST7789 320x240)");
 #else
     Serial.println("Lyrebird starting on Waveshare ESP32-S3-Touch-AMOLED-2.16");
 #endif
@@ -204,6 +234,11 @@ void setup() {
 #if defined(BOARD_LCD35B)
     if (!boardPowerBegin()) Serial.println("power: AXP2101 not found; shutdown disabled");
     if (!boardDisplayBegin()) Serial.println("display: AXS15231B init failed");
+#elif defined(BOARD_LCD14H)
+    // 14-handheld 没有 PMIC：显示初始化自成一体（PCA9557 拉 CS + ST7789），
+    // 先跑屏再跑（空实现的）电源，和厂商 BSP 的顺序一致。
+    if (!boardDisplayBegin()) Serial.println("display: ST7789 init failed");
+    boardPowerBegin();   // no-op on this board (no PMIC), kept for a uniform flow
 #elif defined(BOARD_RLCD42)
     // RLCD-4.2 没有 PMIC，电池是分立电路管的，所以上电顺序只有屏 + 音频。
     // Wire(13/14) 由 boardDisplayBegin() 打开，正是 ES8311 编解码器所在的那条 I2C。
@@ -213,7 +248,7 @@ void setup() {
     if (!boardPowerBegin()) Serial.println("power: AXP2101 not found; shutdown disabled");
 #endif
 
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
     gesture::gestureSetHandler(onGesture);
 #endif
     buttonsBegin();
@@ -256,9 +291,9 @@ void setup() {
     scheduleBegin();
     printSchedule();
     s_schedPlaying = true;  // we boot playing; the first check parks us if we must
-#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42) || defined(BOARD_LCD14H)
     audioSetVolume(0.35f);   // comfortable starting level for the ES8311 speaker
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
     s_baseVolume = audioGetVolume();
 #endif
 #endif
@@ -300,14 +335,58 @@ static void schedPlay() {
         s_standby = false;
         displaySetSleep(false);
         displaySetBrightness(AMOLED_BRIGHTNESS);
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
         gesture::gestureBegin();
 #endif
     }
     if (!chorusEnabled()) chorusSetEnabled(true);
     audioSetRunning(true);
+    // Only the automatic window ramps its volume. A manual wake already knows
+    // what it wants and must keep the level it had, so check s_manualPlay first.
+    if (!s_manualPlay) {
+        audioSetVolume(VOL_RAMP_LOW);
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+        s_baseVolume = VOL_RAMP_LOW;
+#endif
+        s_volRampActive = true;
+        s_volRampStartMs = millis();
+    } else {
+        s_volRampActive = false;
+    }
     pausedSinceMs = 0;
     uiFullRedraw();
+}
+
+// Advance the scheduled-window volume ramp. Runs from loop(), so it keeps
+// tracking even while a frame is being pushed. A gesture or a manual wake ends
+// the ramp (see onGesture / the tap handler) - the user's own setting wins.
+static void volumeRampTick() {
+    if (!s_volRampActive) return;
+    if (!s_schedPlaying || s_manualPlay) { s_volRampActive = false; return; }
+    const uint32_t elapsed = millis() - s_volRampStartMs;
+    float t = (float)elapsed / (float)s_volRampMs;
+    if (t >= 1.0f) {
+        audioSetVolume(VOL_RAMP_HIGH);
+        s_volRampActive = false;
+        Serial.printf("sched: 音量渐变结束 -> %d%%\n", (int)(VOL_RAMP_HIGH * 100.0f + 0.5f));
+    } else {
+        audioSetVolume(VOL_RAMP_LOW + (VOL_RAMP_HIGH - VOL_RAMP_LOW) * t);
+    }
+    // Once a minute is enough to prove the ramp is really moving without
+    // turning the console into a flood.
+    static uint32_t s_lastRampLog = 0;
+    if (millis() - s_lastRampLog >= 60000) {
+        s_lastRampLog = millis();
+        Serial.printf("sched: 音量渐变 %d%%（已 %lus）\n",
+                      (int)(audioGetVolume() * 100.0f + 0.5f),
+                      (unsigned long)(elapsed / 1000));
+    }
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+    s_baseVolume = audioGetVolume();
+#endif
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+    s_chromeDirty = true;   // keep the on-screen volume bar in sync
+#endif
 }
 
 // Paints the parked screen. Kept separate from schedStandby() so a schedule edit
@@ -316,22 +395,48 @@ static void schedPlay() {
 static void drawStandbyPage() {
     const ScheduleConfig cfg = scheduleGet();
     char buf[48];
-    const int x = 18;
     const uint16_t blue = rgb565(90, 200, 255);
+#if defined(BOARD_LCD14H)
+    // 320x240 panel: the 320x480 layout below would push "现在/下次/轻触" clean
+    // off the bottom edge, so this board gets a compact variant. Everything is
+    // packed into 240 px and each text size drops to the small 12 px grid.
+    const int x = 8;
+    const uint8_t titleSize = 2;
+    const uint8_t rowSize = 2;
+    const int titleY = 6;
+    const int rowStep = 30;
+    const uint8_t timeSize = 2;
+    const int nowY = 104;
+    const int nextY = 138;
+    const int stateY = 172;
+    const int hintY = 204;
+    int y = 38;
+#else
+    const int x = 18;
+    const uint8_t titleSize = 3;
+    const uint8_t rowSize = 2;
+    const int titleY = 84;
+    const int rowStep = 40;
+    const uint8_t timeSize = 2;
+    const int nowY = 262;
+    const int nextY = 296;
+    const int stateY = 332;
+    const int hintY = 386;
+    int y = 146;
+#endif
     displayGfx().fillScreen(RGB565_BLACK);
-    uiDrawText(x, 84, 3, RGB565_WHITE, RGB565_BLACK, "定时播放");
+    uiDrawText(x, titleY, titleSize, RGB565_WHITE, RGB565_BLACK, "定时播放");
 
     // Both windows, so the parked screen answers "when will it sing next"
     // without anyone reaching for a phone.
-    int y = 146;
     for (int i = 0; i < SCHED_WINDOWS; i++) {
         const ScheduleWindow& w = cfg.win[i];
         if (w.durMin == 0) continue;
         snprintf(buf, sizeof(buf), "时段%d  %02u:%02u - %02u:%02u", i + 1, w.startMin / 60,
                  w.startMin % 60, (w.startMin + w.durMin) / 60 % 24,
                  (w.startMin + w.durMin) % 60);
-        uiDrawText(x, y, 2, blue, RGB565_BLACK, buf);
-        y += 40;
+        uiDrawText(x, y, rowSize, blue, RGB565_BLACK, buf);
+        y += rowStep;
     }
 
     const time_t now = time(nullptr);
@@ -339,19 +444,19 @@ static void drawStandbyPage() {
         struct tm lt;
         localtime_r(&now, &lt);
         snprintf(buf, sizeof(buf), "现在 %02d:%02d", lt.tm_hour, lt.tm_min);
-        uiDrawText(x, 262, 2, rgb565(170, 170, 170), RGB565_BLACK, buf);
+        uiDrawText(x, nowY, timeSize, rgb565(170, 170, 170), RGB565_BLACK, buf);
         const uint16_t next =
             scheduleNextStart((uint16_t)(lt.tm_hour * 60 + lt.tm_min));
         if (next != 0xFFFF) {
             snprintf(buf, sizeof(buf), "下次 %02u:%02u", next / 60, next % 60);
-            uiDrawText(x, 296, 2, rgb565(170, 170, 170), RGB565_BLACK, buf);
+            uiDrawText(x, nextY, timeSize, rgb565(170, 170, 170), RGB565_BLACK, buf);
         }
-        uiDrawText(x, 332, 1, rgb565(120, 120, 120), RGB565_BLACK, netTimeStateName());
+        uiDrawText(x, stateY, 1, rgb565(120, 120, 120), RGB565_BLACK, netTimeStateName());
     } else {
-        uiDrawText(x, 262, 2, rgb565(220, 120, 120), RGB565_BLACK, "时间未校准");
-        uiDrawText(x, 300, 1, rgb565(150, 150, 150), RGB565_BLACK, "串口输入 wifi 名称 密码");
+        uiDrawText(x, nowY, timeSize, rgb565(220, 120, 120), RGB565_BLACK, "时间未校准");
+        uiDrawText(x, nextY, 1, rgb565(150, 150, 150), RGB565_BLACK, "串口输入 wifi 名称 密码");
     }
-    uiDrawText(x, 386, 2, rgb565(130, 130, 130), RGB565_BLACK, "轻触屏幕立即播放");
+    uiDrawText(x, hintY, 2, rgb565(130, 130, 130), RGB565_BLACK, "轻触屏幕立即播放");
     displayFlush();
 }
 
@@ -470,6 +575,102 @@ static void printClock() {
     Serial.printf("状态: %s\n", s_schedPlaying ? "播放中" : (s_standby ? "待机" : "空闲"));
 }
 
+// ---- touch calibration probe ---------------------------------------------
+//
+// Draws a fixed reference frame (four corner targets + centre cross) once, then
+// a crosshair at each mapped contact as the finger moves. The serial line prints
+// both the raw controller coordinate and the mapped logical one, so the values
+// in board_config.h can be checked against what actually happens on glass.
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+
+static const int16_t kProbeInset = 40;
+
+static void tpProbeTarget(int16_t x, int16_t y, uint16_t color) {
+    Arduino_GFX& g = displayGfx();
+    g.drawCircle(x, y, 10, color);
+    g.drawCircle(x, y, 2, color);
+    g.drawFastHLine(x - 5, y, 11, color);
+    g.drawFastVLine(x, y - 5, 11, color);
+}
+
+static void tpProbeDrawFrame() {
+    Arduino_GFX& g = displayGfx();
+    const int16_t w = board::LCD_WIDTH, h = board::LCD_HEIGHT;
+    g.fillScreen(RGB565_BLACK);
+    const uint16_t cyan = rgb565(0, 200, 220);
+    // Corner targets, in the order the labels read: TL, TR, BL, BR. Inset far
+    // enough from the edge that a finger tip (about 40 px across) can land on
+    // the centre of the crosshair instead of the tolerance being eaten by the
+    // screen bezel.
+    tpProbeTarget(kProbeInset, kProbeInset, cyan);
+    tpProbeTarget(w - 1 - kProbeInset, kProbeInset, cyan);
+    tpProbeTarget(kProbeInset, h - 1 - kProbeInset, cyan);
+    tpProbeTarget(w - 1 - kProbeInset, h - 1 - kProbeInset, cyan);
+    tpProbeTarget(w / 2, h / 2, rgb565(255, 160, 40));   // 5: centre reference
+    // Screen border, so an off-by-one mirror is visible against the edge.
+    g.drawRect(0, 0, w, h, rgb565(50, 50, 50));
+
+    uiDrawText(kProbeInset + 14, kProbeInset - 6, 1, cyan, RGB565_BLACK, "1");
+    uiDrawText(w - 1 - kProbeInset - 4, kProbeInset - 6, 1, cyan, RGB565_BLACK, "2");
+    uiDrawText(kProbeInset + 14, h - 1 - kProbeInset - 14, 1, cyan, RGB565_BLACK, "3");
+    uiDrawText(w - 1 - kProbeInset - 4, h - 1 - kProbeInset - 14, 1, cyan, RGB565_BLACK, "4");
+    uiDrawText(w / 2 + 14, h / 2 - 6, 1, rgb565(255, 160, 40), RGB565_BLACK, "5");
+
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%dx%d", w, h);
+    uiDrawText(w / 2 - 24, h / 2 - 22, 1, rgb565(150, 150, 150), RGB565_BLACK, buf);
+    uiDrawText(w / 2 - 60, h / 2 + 10, 1, rgb565(150, 150, 150), RGB565_BLACK,
+               "按 1-2-3-4-5 顺序点击标靶");
+    displayFlush();
+}
+
+static void tpProbeDrawCross(int16_t x, int16_t y, uint16_t color) {
+    Arduino_GFX& g = displayGfx();
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= board::LCD_WIDTH) x = board::LCD_WIDTH - 1;
+    if (y >= board::LCD_HEIGHT) y = board::LCD_HEIGHT - 1;
+    g.drawFastHLine(x - 8, y, 17, color);
+    g.drawFastVLine(x, y - 8, 17, color);
+    g.drawCircle(x, y, 4, color);
+}
+
+// One probe iteration: read the contacts, paint them, and print each *new*
+// contact once (so the serial log is a clean list of samples, not a flood).
+static void tpProbeTick() {
+    int rawCount = 0, rawX[2] = {0, 0}, rawY[2] = {0, 0};
+    int mapCount = 0;
+    float mapX[2] = {0, 0}, mapY[2] = {0, 0};
+    buttonsProbeLast(&rawCount, rawX, rawY, &mapCount, mapX, mapY);
+
+    if (mapCount <= 0) return;
+
+    const int16_t mx = (int16_t)(mapX[0] + 0.5f), my = (int16_t)(mapY[0] + 0.5f);
+    if ((int)mx == s_tpProbeLastMapX && (int)my == s_tpProbeLastMapY) return;
+    s_tpProbeLastMapX = mx;
+    s_tpProbeLastMapY = my;
+    s_tpProbeLastRawX = rawCount > 0 ? rawX[0] : -1;
+    s_tpProbeLastRawY = rawCount > 0 ? rawY[0] : -1;
+
+    // Erase the previous crosshair by repainting the frame region is too costly
+    // per sample; instead draw the new cross in white and let the old one carry
+    // over. A single `tp reset` redraws the reference frame.
+    tpProbeDrawCross(mx, my, RGB565_WHITE);
+    displayFlush();
+
+    if (rawCount > 0) {
+        Serial.printf("tp: raw=(%d,%d) -> map=(%d,%d)  count=%d\n", rawX[0], rawY[0], mx, my,
+                      mapCount);
+        if (rawCount > 1) {
+            Serial.printf("tp: raw2=(%d,%d)\n", rawX[1], rawY[1]);
+        }
+    } else {
+        Serial.printf("tp: map=(%d,%d) (raw 未捕获)\n", mx, my);
+    }
+}
+
+#endif  // BOARD_LCD35B || BOARD_LCD14H
+
 static void handleCommand(char* line) {
     // Split the verb off, keep the rest for commands that take free text.
     char* verb = strtok(line, " \t");
@@ -484,6 +685,9 @@ static void handleCommand(char* line) {
         Serial.println("      分钟填 0 表示关掉该时段；屏幕长按可直接打开定时设置页");
         Serial.println("      shot 把当前画面按 RGB565 原始数据从串口发出（调试用）");
         Serial.println("      tap X Y 向设置页注入一次点击（调试用）");
+        Serial.println("      tp 触摸标定探针：屏幕画四角标靶并打印原始/映射坐标（tp reset|off）");
+        Serial.println("      ramp [秒] 定时鸣叫的起始音量渐变：15%->30%，默认 10 分钟（调试用）");
+        Serial.println("      diag 回读 PCA9557/背光引脚状态并扫描 I2C（调试用）");
     } else if (!strcmp(verb, "time")) {
         printClock();
     } else if (!strcmp(verb, "settings")) {
@@ -549,7 +753,6 @@ static void handleCommand(char* line) {
                 Serial.println("sched: 用法 sched on|off | sched 1 07:00 60 | sched 2 18:00 60");
             }
         }
-    } else if (!strcmp(verb, "settime")) {
     } else if (!strcmp(verb, "shot")) {
         // Diagnostic: stream the composed frame as raw RGB565 (LE) so a host can
         // rebuild what the panel is showing. There is no camera on this board and
@@ -594,6 +797,93 @@ static void handleCommand(char* line) {
 #else
         Serial.println("tap: 只有 3.5B 有设置页");
 #endif
+    } else if (!strcmp(verb, "bl")) {
+        // Backlight bench test. `bl on`/`bl off` set LEDC duty through the normal
+        // path (active-low: on = duty full). `bl pin high|low` detaches LEDC and
+        // drives GPIO42 as a plain push-pull output, so the two polarities can be
+        // compared on hardware without a rebuild.
+#if defined(BOARD_LCD14H)
+        if (rest && !strcmp(rest, "on")) {
+            displaySetBrightness(255);
+            Serial.println("bl: 背光开（duty 1023 -> 反相 -> 引脚 LOW）");
+        } else if (rest && !strcmp(rest, "off")) {
+            displaySetBrightness(0);
+            Serial.println("bl: 背光关（duty 0 -> 反相 -> 引脚 HIGH）");
+        } else if (rest && !strncmp(rest, "pin", 3)) {
+            const char* lv = rest + 3;
+            while (*lv == ' ') lv++;
+            ledcDetach(board::LCD_BL);
+            pinMode(board::LCD_BL, OUTPUT);
+            const bool high = !strcmp(lv, "high");
+            digitalWrite(board::LCD_BL, high ? HIGH : LOW);
+            Serial.printf("bl: GPIO42 直驱 = %s（LEDC 已 detach）\n",
+                          high ? "HIGH" : "LOW");
+        } else if (rest && !strncmp(rest, "duty", 4)) {
+            int v = -1;
+            if (sscanf(rest + 4, "%d", &v) == 1 && v >= 0 && v <= 255) {
+                displaySetBrightness((uint8_t)v);
+                Serial.printf("bl: brightness=%d\n", v);
+            } else {
+                Serial.println("bl: 用法 bl duty 0..255");
+            }
+        } else {
+            Serial.println("bl: 用法 bl on | bl off | bl pin high|low | bl duty 0..255");
+        }
+#else
+        Serial.println("bl: 只有 14H 有背光直测");
+#endif
+    } else if (!strcmp(verb, "diag")) {
+#if defined(BOARD_LCD14H)
+        displayDiag();
+#else
+        Serial.println("diag: 只有 14H 有硬件诊断");
+#endif
+    } else if (!strcmp(verb, "tp")) {
+        // Touch calibration probe: parks a reference frame on the panel and
+        // reports raw -> mapped coordinates for every contact. `tp reset`
+        // repaints the frame, `tp off` returns to the normal UI.
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+        const bool wantOff = rest && !strcmp(rest, "off");
+        if (wantOff) {
+            s_tpProbe = false;
+            dark = false;
+            displaySetSleep(false);
+            displaySetBrightness(AMOLED_BRIGHTNESS);
+            // Undo what turning the probe on stopped, or the pause timeout would
+            // park the device a minute later.
+            chorusSetEnabled(true);
+            audioSetRunning(true);
+            pausedSinceMs = 0;
+            lastSlotSeen = chorusSlot();
+            slotSinceMs = millis();
+            dwellWrapUp = false;
+            gesture::gestureBegin();
+            uiFullRedraw();
+            Serial.println("tp: 探针关闭，回到主界面");
+        } else {
+            if (!s_tpProbe) {
+                // Stop the chorus so the probe frame is not repainted over by
+                // uiFrame(), and keep the panel awake.
+                s_tpProbe = true;
+                chorusSetEnabled(false);
+                audioSetRunning(false);
+                dark = false;
+                s_standby = false;
+                displaySetSleep(false);
+                displaySetBrightness(AMOLED_BRIGHTNESS);
+                gesture::gestureBegin();
+                s_tpProbeLastMapX = s_tpProbeLastMapY = -1;
+            }
+            tpProbeDrawFrame();
+            Serial.printf("tp: 探针已开 %dx%d，按 1-2-3-4-5 顺序点击标靶（tp reset 重画 / tp off 退出）\n",
+                          board::LCD_WIDTH, board::LCD_HEIGHT);
+            Serial.printf("tp: 当前映射 swap=%d mirrorX=%d mirrorY=%d raw=%dx%d\n",
+                          (int)board::TP_SWAP_XY, (int)board::TP_MIRROR_X,
+                          (int)board::TP_MIRROR_Y, board::TP_RAW_W, board::TP_RAW_H);
+        }
+#else
+        Serial.println("tp: 只有触摸板有探针");
+#endif
     } else if (!strcmp(verb, "settime")) {
         int Y = 0, M = 0, D = 0, h = 0, m = 0, s = 0;
         if (rest && sscanf(rest, "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &s) >= 5) {
@@ -617,6 +907,23 @@ static void handleCommand(char* line) {
         } else {
             Serial.println("settime: 用法 settime 2026-12-03 21:05:00");
         }
+    } else if (!strcmp(verb, "ramp")) {
+        // Bench knob for the scheduled-window volume ramp. `ramp <seconds>`
+        // temporarily shortens it so a 10-minute fade can be watched in 20 s;
+        // `ramp` alone reports the current setting and the live volume.
+        int secs = -1;
+        if (rest && sscanf(rest, "%d", &secs) == 1 && secs >= 5 && secs <= 3600) {
+            s_volRampMs = (uint32_t)secs * 1000UL;
+            Serial.printf("ramp: 渐变时长 = %d 秒（重启后恢复 10 分钟）\n", secs);
+        } else if (rest && *rest) {
+            Serial.println("ramp: 用法 ramp 20 | ramp（查询）");
+        }
+        Serial.printf("ramp: 当前时长 = %lus，渐变中=%d，音量=%d%%，区间 %d%%..%d%%\n",
+                      (unsigned long)(s_volRampMs / 1000),
+                      s_volRampActive ? 1 : 0,
+                      (int)(audioGetVolume() * 100.0f + 0.5f),
+                      (int)(VOL_RAMP_LOW * 100.0f + 0.5f),
+                      (int)(VOL_RAMP_HIGH * 100.0f + 0.5f));
     } else {
         Serial.printf("未知命令 \"%s\"，输入 help 查看\n", verb);
     }
@@ -688,7 +995,21 @@ void loop() {
 #endif
     netTimeTick();
     pollSerialConsole();
+
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+    // The calibration probe owns the panel while it is up. Park everything else
+    // (schedule tick, chorus, dwell timer, pause timeout) so it cannot repaint
+    // over the probe frame or drop the device into standby mid-calibration.
+    // pollSerialConsole runs first so `tp off` still gets through.
+    if (s_tpProbe) {
+        pausedSinceMs = 0;
+        tpProbeTick();
+        delay(20);
+        return;
+    }
+#endif
     scheduleTick();
+    volumeRampTick();
 
 #if defined(BOARD_LCD35B)
     // The schedule editor is modal: it owns the panel and the touch contacts, and
@@ -725,7 +1046,7 @@ void loop() {
     }
 
     if (dark) {
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
         // Any contact wakes the screen; the gesture engine is reset so the wake
         // tap is not also read as a tap/long-press.
         int touchCount = 0;
@@ -736,7 +1057,7 @@ void loop() {
                              || btnWasReleased(BTN_C);
 #endif
         if (touched) {
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
             Serial.printf("sched: 轻触唤醒（触点 %d，待机=%d）\n", touchCount, s_standby ? 1 : 0);
 #else
             Serial.printf("sched: 按键唤醒（待机=%d）\n", s_standby ? 1 : 0);
@@ -753,7 +1074,7 @@ void loop() {
                 pausedSinceMs = millis();
                 displaySetSleep(false);
                 displaySetBrightness(AMOLED_BRIGHTNESS);
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
                 gesture::gestureBegin();
 #endif
                 uiFullRedraw();
@@ -766,7 +1087,7 @@ void loop() {
     bool chromeDirty = false;
     bool fullDirty = false;
 
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
     // Everything on this board is driven by gestures, which already recorded
     // their effect in the handler; just publish the dirty flags.
     chromeDirty = s_chromeDirty;

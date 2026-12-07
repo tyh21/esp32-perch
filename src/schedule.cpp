@@ -11,8 +11,8 @@
 #define KEY_START2 "scS2"
 #define KEY_DUR2 "scD2"
 
-#define DEFAULT_START 420   // 07:00
-#define DEFAULT_START2 1080 // 18:00
+#define DEFAULT_START 450    // 07:30
+#define DEFAULT_START2 1110  // 18:30
 #define DEFAULT_DUR 60
 
 static Preferences s_prefs;

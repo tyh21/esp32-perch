@@ -116,6 +116,53 @@ static int SCR_H = board::LCD_HEIGHT;
 #define BAND_Y (VOL_Y + VOL_H + 2)
 #define BAND_H (BAR_Y - 8 - BAND_Y)
 #define NAME_MAX_W 240
+#define NAME_MAX_SIZE 3
+#define NAME_Y_FOR(size) (NAME_Y + (3 - (size)) * 4)
+#elif defined(BOARD_LCD14H)
+// 320x240 landscape (ST7789 at rotation 1, drawn straight to the panel):
+//   header 0..52    : row 1 = centred bird name (size 2) with the volume
+//                     percentage at the right edge (size 1);
+//                     row 2 = slot/state on the left, voices/DSP on the right
+//   volume 52..55   : full-width volume bar, just below the header buffer
+//   galaxy 57..180  : the band, 308 x 123
+//   bottom 184..240 : three-zone card bar (上一只 / 静音 / 下一只 >), 56 px
+//
+// This is the tightest panel in the family (240 px tall instead of 300/360/480),
+// so every box is budgeted against the renderer's real line heights: size2 is a
+// 24 px font whose line box is ~30 px, size1 a 12 px font at ~17 px, and
+// chineseTextDrawBuffer() refuses a run whose y + lineHeight exceeds the buffer
+// height. Name at y=2 covers 2..32, info at y=34 covers 34..51, both inside the
+// 52 px header. The card bar holds 30 + 17 px lines at y=2 / y=35 inside 56.
+//
+// The volume bar sits OUTSIDE the header buffer on purpose: flushHeader()
+// re-blits the whole header on every readout change and would wipe it.
+#define HEAD_H 52
+#define NAME_Y 0
+#define SUB_Y 34
+#define SUB_SIZE 1
+#define VOL_Y 52
+#define VOL_H 3
+#define VOL_X 0
+#define VOL_W 320
+#define BAR_Y 184
+#define BAR_H 56
+#define BAR_TOP_Y 2
+#define BAR_SUB_Y 35
+#define BAR_SUB_SIZE 1
+#define BAND_X 6
+#define BAND_W 308
+#define BAR_X 0
+#define BAR_W 320
+#define HMARGIN 6
+#define BAND_Y (VOL_Y + VOL_H + 2)
+#define BAND_H (BAR_Y - 4 - BAND_Y)
+// The name is kept at size 2 at most: a size-3 line box (~49 px) leaves no room
+// for the volume percentage on the same row, and this header is only 52 px tall.
+// Width is capped at 220 so the centred run cannot reach the corner readout
+// (which starts at 320 - 6 - ~36).
+#define NAME_MAX_W 220
+#define NAME_MAX_SIZE 2
+#define NAME_Y_FOR(size) (NAME_Y + ((size) == 2 ? 2 : 8))
 #elif defined(BOARD_RLCD42)
 // 400x300 横向（ST7305 单色全反射屏，1 bpp，没有背光）：
 //   header 0..76    : 左边鸟名（size 3），右边音量百分比（size 2）；
@@ -173,6 +220,15 @@ static int SCR_H = board::LCD_HEIGHT;
 #define BAR_SUB_SIZE 2
 #endif
 
+// Which sizes the centred name may use, and where each one sits vertically.
+// Boards that do not override these keep the original 480x480 behaviour.
+#ifndef NAME_MAX_SIZE
+#define NAME_MAX_SIZE 3
+#endif
+#ifndef NAME_Y_FOR
+#define NAME_Y_FOR(size) (NAME_Y + (3 - (size)) * 4)
+#endif
+
 #define PLOT_X (BAND_X + 1)
 #define PLOT_Y (BAND_Y + 1)
 #define PLOT_W (BAND_W - 2)
@@ -180,7 +236,7 @@ static int SCR_H = board::LCD_HEIGHT;
 
 // Sized off the panel, not off a hard-coded 480: the header blit uses SCR_W as
 // its stride, so a wider panel than the buffer would run off the end.
-static uint16_t s_headPixels[board::LCD_WIDTH * (HEAD_H > 70 ? HEAD_H : 70)];
+static uint16_t s_headPixels[board::LCD_WIDTH * HEAD_H];
 static uint16_t* s_bottomPixels = nullptr;
 
 #define SWEEP_STEP 2
@@ -311,7 +367,7 @@ static void drawHeaderText(int16_t x, int16_t y, uint8_t size, uint16_t fg, uint
     uiDrawText(x, y, size, fg, bg, text);
 }
 
-#if !defined(BOARD_LCD35B)
+#if !defined(BOARD_LCD35B) && !defined(BOARD_LCD14H)
 static void drawRightColumn(int y, uint8_t size, uint16_t fg, uint16_t bg,
                             const char* text) {
     const int x = SCR_W - 12 - uiTextWidth(text, size);
@@ -323,7 +379,7 @@ static void drawReadouts(bool force = false, bool flush = true) {
     const float load = audioGetLoad();
     int pct = (int)(load * 100.0f + 0.5f);
     if (pct > 999) pct = 999;
-#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42)
+#if defined(BOARD_LCD35B) || defined(BOARD_RLCD42) || defined(BOARD_LCD14H)
     // Portrait header is only 78 px tall and shares its single info line with
     // the slot/state text on the left, so the readout is the compact size-1
     // form (12 px per glyph) and is cleared by its own measured rectangle
@@ -353,7 +409,7 @@ static void drawReadouts(bool force = false, bool flush = true) {
     }
 
     static char previous[48] = {0};
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
     if (!force && strcmp(value, previous) == 0) return;
     const int rw = uiTextWidth(value, readSize);
     const int rx = SCR_W - 12 - rw;
@@ -431,9 +487,9 @@ static void drawHead() {
             label = raw;
         }
     }
-    const uint8_t nameSize = uiTextWidth(label, 3) <= nameMaxW ? 3
+    const uint8_t nameSize = (NAME_MAX_SIZE >= 3 && uiTextWidth(label, 3) <= nameMaxW) ? 3
                              : (uiTextWidth(label, 2) <= nameMaxW ? 2 : 1);
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
     // Row 1 has the name centred, so the volume percentage goes in the top
     // right corner at size 1 rather than in a right-hand column that would
     // collide with it. The bar below the header carries the same figure
@@ -455,10 +511,10 @@ static void drawHead() {
 #else
     const int nameX = 12;
 #endif
-    drawHeaderText(nameX, NAME_Y + (3 - nameSize) * 4, nameSize,
+    drawHeaderText(nameX, NAME_Y_FOR(nameSize), nameSize,
                    all ? C_ACCENT : C_TEXT, C_HEAD, label);
 
-#if !defined(BOARD_LCD35B)
+#if !defined(BOARD_LCD35B) && !defined(BOARD_LCD14H)
     char value[40];
     if (chineseTextReady()) {
         snprintf(value, sizeof(value), "音量  %d%%", (int)(audioGetVolume() * 100.0f + 0.5f));
@@ -482,8 +538,8 @@ static void drawHead() {
     else if (chorusMode() == MODE_MIX) state = chineseTextReady() ? "轮播" : "mix";
     else state = chineseTextReady() ? "独奏" : "solo";
 
-    #if defined(BOARD_LCD35B)
-    // Narrow 480x320 header: the right column carries the voice/DSP readout, so
+    #if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
+    // Narrow header: the right column carries the voice/DSP readout, so
     // the left sub-line keeps only slot + state to stay clear of it.
     snprintf(buf, sizeof(buf), "%d/%d  %s", chorusSlot() + 1, chorusSlotCount(), state);
 #else
@@ -569,7 +625,7 @@ static void drawBottomStrip() {
     // 所以卡片条按实际可用的键来写。
     static const char* top[3] = {"< 上一只", "无触摸", "下一只 >"};
     static const char* sub[3] = {"KEY·长按减音", "串口设模式", "BOOT·长按增音"};
-#elif defined(BOARD_LCD35B)
+#elif defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
     // Gestures are the primary input here, so the bottom bar advertises them
     // instead of the legacy press-and-hold hints.
     static const char* top[3] = {"< 上一只", "静音", "下一只 >"};

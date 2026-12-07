@@ -6,27 +6,36 @@
 #include "board_config.h"
 #include "gesture.h"
 
-#if defined(BOARD_LCD35B)
+#if defined(BOARD_LCD35B) || defined(BOARD_LCD14H)
 
-// ---- AXS15231B touch (I2C 0x3B) ----
-// Write an 11-byte command, read 14 bytes:
-//   data[1] = contact count (0..2), data[0]==0xFF or data[1]>2 -> invalid.
-//   point i (0..1): x = ((d[2+6i] & 0x0F) << 8) | d[3+6i]
-//                   y = ((d[4+6i] & 0x0F) << 8) | d[5+6i]
-// The controller reports its native 320x480 RAM coordinates. The panel is
-// driven at rotation 1 (MADCTL_MX|MV -> logical 480x320), so the same inverse
-// is applied here; the flags live in board_config.h so a bench test can flip a
-// single mirror without touching this file.
+// ---- touch via raw I2C reads (3.5B: AXS15231B @0x3B / 14H: FT5x06 @0x38) ----
+// Both controllers share the same generic pattern: a small command, then a
+// fixed-length frame whose byte 1 carries the contact count and where every
+// point is 6 bytes of packed coordinates. The parsing below is shared; only the
+// raw read differs per controller.
 namespace {
 
 constexpr uint8_t TP_ADDR = board::TP_ADDR;
-constexpr int RAW_W = board::TP_RAW_W;   // native short side (320)
-constexpr int RAW_H = board::TP_RAW_H;   // native long side  (480)
+constexpr int RAW_W = board::TP_RAW_W;   // native short side
+constexpr int RAW_H = board::TP_RAW_H;   // native long side
 
 bool s_ready = false;
 gesture::Point s_points[2];
 int s_pointCount = 0;
+// Raw (pre-map, pre-gesture) contacts from the last successful read, kept so
+// the serial `tp` probe can report what the controller actually sent.
+int s_rawX[2] = {0, 0};
+int s_rawY[2] = {0, 0};
+int s_rawCount = 0;
+int s_lastRawX[2] = {0, 0};
+int s_lastRawY[2] = {0, 0};
+int s_lastRawCount = 0;
 
+#if defined(BOARD_LCD35B)
+// AXS15231B: write an 11-byte command, read 14 bytes:
+//   data[1] = contact count (0..2), data[0]==0xFF or data[1]>2 -> invalid.
+//   point i (0..1): x = ((d[2+6i] & 0x0F) << 8) | d[3+6i]
+//                   y = ((d[4+6i] & 0x0F) << 8) | d[5+6i]
 bool readTouchRaw(uint8_t* data) {
     static const uint8_t kCmd[11] = {0xB5, 0xAB, 0xA5, 0x5A, 0x00, 0x00,
                                      0x00, 0x0E, 0x00, 0x00, 0x00};
@@ -37,8 +46,29 @@ bool readTouchRaw(uint8_t* data) {
     for (int i = 0; i < 14; i++) data[i] = Wire.read();
     return true;
 }
+int touchCount(const uint8_t* data) { return data[1] & 0x0F; }
+bool touchValid(const uint8_t* data) { return data[0] != 0xFF; }
+#else
+// FT5x06: register 0x02 = contact count; from 0x03 on, 6 bytes per point:
+//   x = ((d[0] & 0x0F) << 8) | d[1]; y = ((d[2] & 0x0F) << 8) | d[3].
+// 13 bytes from reg 0x02 = count + two 6-byte point records. Stored
+// AXS-compatible: data[1] = count, data[2..13] = point registers, so the
+// shared parser below needs no board branch.
+bool readTouchRaw(uint8_t* data) {
+    Wire.beginTransmission(TP_ADDR);
+    Wire.write((uint8_t)0x02);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom((uint8_t)TP_ADDR, (uint8_t)13) != 13) return false;
+    data[1] = (uint8_t)Wire.read();          // reg 0x02: contact count
+    for (int i = 2; i < 14; i++) data[i] = (uint8_t)Wire.read();
+    data[0] = 0x00;                          // "valid" sentinel for touchValid
+    return true;
+}
+int touchCount(const uint8_t* data) { return data[1] & 0x0F; }
+bool touchValid(const uint8_t* data) { (void)data; return true; }
+#endif
 
-// Map a native contact to logical screen space (480x320).
+// Map a native contact to logical screen space via the board flags.
 void mapPoint(int rawX, int rawY, gesture::Point& out) {
     int lx = board::TP_SWAP_XY ? rawY : rawX;
     int ly = board::TP_SWAP_XY ? rawX : rawY;
@@ -55,8 +85,13 @@ void mapPoint(int rawX, int rawY, gesture::Point& out) {
 void buttonsBegin() {
     Wire.beginTransmission(TP_ADDR);
     s_ready = (Wire.endTransmission() == 0);
+#if defined(BOARD_LCD35B)
     Serial.println(s_ready ? "touch: AXS15231B ready (3.5B)"
                            : "touch: AXS15231B not found");
+#else
+    Serial.println(s_ready ? "touch: FT5x06 ready (14H)"
+                           : "touch: FT5x06 not found");
+#endif
     gesture::gestureBegin();
 }
 
@@ -67,17 +102,35 @@ void buttonsUpdate() {
 
     uint8_t data[14] = {0};
     s_pointCount = 0;
+    s_rawCount = 0;
     if (readTouchRaw(data)) {
-        const uint8_t reported = data[1] & 0x0F;
-        if (data[0] != 0xFF && reported >= 1 && reported <= 2) {
+        const uint8_t reported = touchCount(data);
+        if (touchValid(data) && reported >= 1 && reported <= 2) {
             for (uint8_t i = 0; i < reported && i < 2; i++) {
+                // Shared frame layout: data[2+6i..5+6i] = point i XH/XL/YH/YL.
+                // (FT5x06 also carries the track id in data[2+6i]>>4, unused.)
                 const int rawX = ((data[2 + 6 * i] & 0x0F) << 8) | data[3 + 6 * i];
                 const int rawY = ((data[4 + 6 * i] & 0x0F) << 8) | data[5 + 6 * i];
                 if (rawX > RAW_W || rawY > RAW_H) continue;
+                if (s_rawCount < 2) {
+                    s_rawX[s_rawCount] = rawX;
+                    s_rawY[s_rawCount] = rawY;
+                    s_rawCount++;
+                }
                 gesture::Point& p = s_points[s_pointCount++];
                 mapPoint(rawX, rawY, p);
                 p.id = (int)i;
             }
+        }
+    }
+
+    // Latch the last non-empty sample so a probe/host can still read it after
+    // the finger has lifted (contact reads only last a few frames).
+    if (s_rawCount > 0) {
+        s_lastRawCount = s_rawCount;
+        for (int i = 0; i < s_rawCount; i++) {
+            s_lastRawX[i] = s_rawX[i];
+            s_lastRawY[i] = s_rawY[i];
         }
     }
 
@@ -86,7 +139,38 @@ void buttonsUpdate() {
     gesture::gestureTick(now);
 }
 
-// The 3.5B uses gestures; the legacy three-zone API always reports "not pressed".
+// --- calibration probe ------------------------------------------------------
+// Raw contacts from the most recent *pressed* sample, and their mapped logical
+// coordinates (what the gesture engine and hit tests actually see).
+void buttonsProbeLast(int* rawCount, int* rawX, int* rawY,
+                     int* mapCount, float* mapX, float* mapY) {
+    if (rawCount) *rawCount = s_rawCount;
+    if (rawX && rawY) {
+        for (int i = 0; i < 2; i++) {
+            rawX[i] = s_rawX[i];
+            rawY[i] = s_rawY[i];
+        }
+    }
+    if (mapCount) *mapCount = s_pointCount;
+    if (mapX && mapY) {
+        for (int i = 0; i < 2; i++) {
+            mapX[i] = s_points[i].x;
+            mapY[i] = s_points[i].y;
+        }
+    }
+}
+
+void buttonsProbeLatch(int* count, int* rawX, int* rawY) {
+    if (count) *count = s_lastRawCount;
+    if (rawX && rawY) {
+        for (int i = 0; i < 2; i++) {
+            rawX[i] = s_lastRawX[i];
+            rawY[i] = s_lastRawY[i];
+        }
+    }
+}
+
+// These boards use gestures; the legacy three-zone API always reports "not pressed".
 bool btnPressedFor(uint8_t index, uint32_t ms) { (void)index; (void)ms; return false; }
 bool btnWasReleased(uint8_t index) { (void)index; return false; }
 

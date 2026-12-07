@@ -68,6 +68,7 @@ TF 使用 SPI2（SCK 2、MISO 3、MOSI 1、CS 41），AMOLED 使用 SPI3。
 | `waveshare-lcd-1-85c` | ESP32-S3-Touch-LCD-1.85C | ST77916 360×360 QSPI | CST816 | SDMMC 1-bit |
 | `waveshare-lcd-3-5b` | ESP32-S3-Touch-LCD-3.5B | AXS15231B 480×320 QSPI | AXS15231B（双点） | SDMMC 1-bit |
 | `waveshare-rlcd-4-2` | ESP32-S3-RLCD-4.2 | ST7305 400×300 单色 SPI | 无（KEY / BOOT 键） | 无（未接线） |
+| `handheld-14h` | ESP32-S3 手持板 14-handheld | ST7789 320×240 SPI | FT5x06（双点） | SDMMC 1-bit |
 
 ### ESP32-S3-RLCD-4.2
 
@@ -183,6 +184,69 @@ rotation 1（`MX|MV`）会黑屏，官方 ESP-IDF 参考工程同样不用硬件
 
 中文字体在 SDMMC 板型上从 TF 卡根目录读取（`/sdcard/NotoSansSC.ttf`），
 不再使用 USB 字体接收器，字体文件需提前复制到卡里。
+
+### ESP32-S3 手持板 14-handheld
+
+| 部件 | 型号 / 参数 |
+| --- | --- |
+| 屏幕 | ST7789，原生 240×320，横屏使用（rotation 1），SPI3 最高 40 MHz |
+| 触摸 | FT5x06（I²C 0x38），最多同时两点 |
+| 音频 | ES8311 编解码器（I²C 0x18），I²S1，功放使能走 IO 扩展 |
+| 电源 | 无 PMIC（电池由分立电路管理） |
+| 存储 | SDMMC 1-bit |
+| 扩展 | PCA9557 IO 扩展（I²C 0x19） |
+
+引脚分配（来自 `14-handheld` 厂商工程 `esp32_s3_szp.h`）：
+
+| 功能 | 引脚 |
+| --- | --- |
+| SPI3 MOSI / SCLK / DC | GPIO40 / GPIO41 / GPIO39 |
+| LCD 片选 / 功放使能 | PCA9557 bit0 / bit1（I²C 0x19，地址内 0x03=配置，0x01=输出） |
+| 背光 | GPIO42（高=亮，**无 PWM，只有开/关**） |
+| 触摸 SDA / SCL | GPIO1 / GPIO2 |
+| I²S1 MCLK / BCLK / LRCK / DOUT / DIN | GPIO38 / GPIO14 / GPIO13 / GPIO45 / GPIO12 |
+| SDMMC CLK / CMD / D0 | GPIO47 / GPIO48 / GPIO21 |
+
+**屏和触摸都是 240×320 原生，UI 按横屏 320×240 布局。** ST7789 构造时必须按
+原生 240×320 传入再请求 rotation 1（`Arduino_ST7789(&bus, GFX_NOT_DEFINED, 1,
+true, 240, 320)`）。若按 320×240 传入再旋转，得到的是反向的 240×320，画面会转错
+90°。rotation 1 对应 `MADCTL = MX|MV`，与厂商固件的 `swap_xy(true) +
+mirror(true, false)` 等价。
+
+这块板走的是 **HWSPI 增量刷新**路径（和 1.85C / AMOLED 一样），不是 3.5B 那种整屏
+画布整帧推送，所以每帧只重绘变化区域，320×240 下帧率不受整帧带宽限制。
+
+**PCA9557 只有一个输出寄存器，必须读-改-写。** 片选与功放使能共用同一个 8 位输出
+端口，任何一次写都会覆盖整个端口，所以驱动里先读回当前值，只改目标位再写回。开机
+序列是：`Wire` 拉到 400 kHz → 配置 0xF8、输出初值 0x05（释放片选、关功放）→
+`begin(40000000)` → 背光亮。
+
+屏幕布局（320×240 横屏）：
+
+| 区域 | 内容 |
+| --- | --- |
+| y 0–34 | 鸟名（size 2，最大宽 220 px） |
+| y 34–52 | 槽位 / 状态副标题 + 右上角音量百分比 |
+| y 52–55 | 通栏音量条（3 px） |
+| y 57–180 | 星图带（308×123） |
+| y 184–240 | 三热区卡片条（上一只 / 静音 / 下一只），56 px |
+
+星图带只有 308×123，缩放取 `min(w/310, h/147)` 后系数约 0.82，星点比大屏板型偏小，
+这是这块小屏的固有取舍。
+
+手势与 3.5B 同一套引擎（双指横滑音量、双指纵滑换鸟、双指双击暂停、单指长按设置页），
+但**设置页在本板不开放**：`settings_page.cpp` 整篇以 320×480 布局写在
+`#if defined(BOARD_LCD35B)` 里，320×240 上排不下。串口的 `settings` 与 `tap` 命令
+同样只对 3.5B 生效。
+
+背光只有 GPIO42 的开/关，`displaySetBrightness()` 在这块板上只做阈值判断（0 熄灭，
+其余点亮），没有真正的亮度档位。
+
+定时的**待机页**在这块板有一套紧凑排版（标题 y=6、时段从 y=38 起每行 30 像素、
+当前时间 y=104、下次 y=138、状态行 y=172、底部提示 y=204），因为 3.5B/AMOLED 的
+320×480 坐标在 240 像素高的屏上会把“现在 / 下次 / 轻触播放”三行直接推到屏幕外。
+这块板没有 RTC 芯片，所以“现在”要靠串口 `wifi` 对时或 `settime` 写入；
+没有有效时间时待机页显示“时间未校准”。
 
 ## 操作说明
 
@@ -431,12 +495,13 @@ python3 tools/preview_galaxy.py --out galaxy-preview
 ## 常用命令速查
 
 把命令里的 env 换成目标开发板即可（`waveshare-amoled-2-16`、
-`waveshare-lcd-1-85c`、`waveshare-lcd-3-5b`、`waveshare-rlcd-4-2`）。
+`waveshare-lcd-1-85c`、`waveshare-lcd-3-5b`、`waveshare-rlcd-4-2`、`handheld-14h`）。
 
 1.85 寸圆屏	waveshare-lcd-1-85c
 3.5B	waveshare-lcd-3-5b
 2.16 AMOLED	waveshare-amoled-2-16
 4.2 吋全反射单色屏	waveshare-rlcd-4-2
+14 手持板	handheld-14h
 
 | 用途 | 命令 |
 | --- | --- |
@@ -484,3 +549,38 @@ C:\Users\tyh21\.platformio\penv\Scripts\esptool.exe --port COM12 --baud 921600 ^
 
 中文界面需要把 `assets/fonts/NotoSansSC.ttf` 拷到板载 microSD 卡根目录
 （开机自动加载，卡在 `/sdcard/NotoSansSC.ttf`）；没放字体时界面退回英文标签。
+
+## 14-handheld 编译与烧录
+
+手持板（ST7789 320×240 + FT5x06 + ES8311，16 MB Flash DIO / 8 MB octal PSRAM）：
+
+```bash
+# 1) 编译
+pio run -e handheld-14h
+
+# 2) 烧录（本机 macOS；Windows 上把端口换成 COMx）
+pio run -e handheld-14h -t upload --upload-port /dev/cu.usbmodem13301
+
+# 3) 串口心跳（每 5 秒一行：字体/音量/槽位/帧率）
+pio device monitor -e handheld-14h -p /dev/cu.usbmodem13301 -b 115200
+```
+
+这块板的 Flash 是 **DIO** 模式而不是常见板型的 QIO，所以 `platformio.ini` 里用的是
+`board_build.arduino.memory_type = dio_opi` 加 `board_build.flash_mode = dio`。改成
+`qio_opi` 会按 QIO 配置 Flash，与厂商固件的烧写参数不一致。
+
+如果 `pio run -t upload` 卡住，直接用 esptool：
+
+```bash
+cd .pio/build/handheld-14h
+~/.platformio/penv/bin/python -m esptool --port /dev/cu.usbmodem13301 --baud 921600 \
+  write_flash 0x0 bootloader.bin 0x8000 partitions.bin 0x10000 firmware.bin
+```
+
+**触摸方向需要实机确认。** `board_config.h` 里的 14H 段目前是
+`TP_SWAP_XY=true`、`TP_MIRROR_X=false`、`TP_MIRROR_Y=true`，这三项是从 ST7789
+rotation 1 的 `MADCTL` 推出来的，还没有在实物上逐角验证。如果发现触摸点和手指
+错位（镜像或转置），改这三个开关即可，不需要动触摸读取代码：FT5x06 读出的 13 字节
+被映射成与 AXS15231B 相同的布局，`mapPoint()` 与手势引擎完全共用。
+
+中文界面同样需要把 `assets/fonts/NotoSansSC.ttf` 拷到 TF 卡根目录（`/sdcard/NotoSansSC.ttf`）。
